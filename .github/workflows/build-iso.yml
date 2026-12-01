@@ -1,134 +1,149 @@
-name: Build ISO
+
+name: Build NOZHAT ISO
 
 on:
   push:
-    branches: [ main, master ]
-    tags: [ 'v*' ]
+    branches: [main, master]
+    tags: ['v*']
   pull_request:
-    branches: [ main, master ]
+    branches: [main, master]
   workflow_dispatch:
     inputs:
       version:
-        description: 'Optional version override (default: read from VERSION file)'
+        description: 'Optional version override (default: VERSION file)'
         required: false
         type: string
 
-# Cancel superseded runs on the same ref
 concurrency:
-  group: build-iso-${{ github.ref }}
+  group: build-nozhat-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   build:
-    name: Build LuminaOS ISO
+    name: Build NOZHAT ISO
     runs-on: ubuntu-22.04
-    timeout-minutes: 360   # GitHub's hard limit is 6h; we expect 20-40 min
+    timeout-minutes: 360
+    permissions:
+      contents: write
 
     steps:
-      # --------------------------------------------------------------------
       - name: Checkout
         uses: actions/checkout@v4
         with:
           fetch-depth: 1
 
-      # --------------------------------------------------------------------
       - name: Read version
         id: ver
+        env:
+          VERSION_OVERRIDE: ${{ inputs.version }}
         run: |
-          if [ -n "${{ github.event.inputs.version }}" ]; then
-            echo "version=${{ github.event.inputs.version }}" >> "$GITHUB_OUTPUT"
+          set -eu
+
+          if [ -n "$VERSION_OVERRIDE" ]; then
+            VERSION="$VERSION_OVERRIDE"
           else
-            echo "version=$(cat VERSION)" >> "$GITHUB_OUTPUT"
+            VERSION="$(cat VERSION)"
           fi
 
-      # --------------------------------------------------------------------
-      # Build inside the official Alpine container.
-      # We need --privileged so the chroot inside can mount /proc etc.
-      # GitHub's ubuntu-22.04 runners allow this.
+          if ! echo "$VERSION" | grep -Eq '^[0-9]+(\.[0-9]+)*([.-][A-Za-z0-9.-]+)?$'; then
+            echo "::error::Invalid version format: $VERSION"
+            exit 1
+          fi
+
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "Building NOZHAT version: $VERSION"
+
       - name: Build ISO in Alpine container
+        env:
+          BUILD_VERSION: ${{ steps.ver.outputs.version }}
         run: |
           set -euo pipefail
-          echo "==> Building LuminaOS ${{ steps.ver.outputs.version }}"
 
-          docker run --rm --privileged \
+          docker run --rm \
             -v "$PWD":/work \
             -w /work \
-            -e VERSION="${{ steps.ver.outputs.version }}" \
+            -e VERSION="$BUILD_VERSION" \
             alpine:3.20 \
-            sh -c '
-              set -eu
-              apk update
-              apk add --no-cache \
-                alpine-sdk apk-tools syslinux grub grub-efi mtools dosfstools \
-                xorriso squashfs-tools mkinitfs busybox-extras cpio findutils \
-                ca-certificates brotli zstd
-              sh build/build.sh
-            '
+            sh build/build.sh
 
-      # --------------------------------------------------------------------
       - name: Verify artifact exists
+        env:
+          BUILD_VERSION: ${{ steps.ver.outputs.version }}
         run: |
-          ls -la build/output/ || true
-          test -f "build/output/lumina-os-${{ steps.ver.outputs.version }}-x86_64.iso"
-          test -f "build/output/lumina-os-${{ steps.ver.outputs.version }}-x86_64.iso.sha256"
-          echo "## ISO build summary" >> "$GITHUB_STEP_SUMMARY"
-          echo "" >> "$GITHUB_STEP_SUMMARY"
-          echo "| File | Size |" >> "$GITHUB_STEP_SUMMARY"
-          echo "|------|------|" >> "$GITHUB_STEP_SUMMARY"
-          SIZE=$(du -h "build/output/lumina-os-${{ steps.ver.outputs.version }}-x86_64.iso" | cut -f1)
-          echo "| lumina-os-${{ steps.ver.outputs.version }}-x86_64.iso | $SIZE |" >> "$GITHUB_STEP_SUMMARY"
+          set -euo pipefail
 
-      # --------------------------------------------------------------------
-      - name: Fix artifact ownership & compress for upload
+          ISO="build/output/nozhat-${BUILD_VERSION}-x86_64.iso"
+          CHECKSUM="${ISO}.sha256"
+
+          echo "Checking generated files..."
+          ls -lah build/output/
+
+          test -s "$ISO"
+          test -s "$CHECKSUM"
+
+          SIZE="$(du -h "$ISO" | cut -f1)"
+
+          {
+            echo "## NOZHAT ISO build summary"
+            echo ""
+            echo "| File | Size |"
+            echo "|------|------|"
+            echo "| nozhat-${BUILD_VERSION}-x86_64.iso | $SIZE |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Prepare download archive
+        env:
+          BUILD_VERSION: ${{ steps.ver.outputs.version }}
         run: |
-          # Files were created as root inside the Alpine container; chown to
-          # the runner user so subsequent steps can read them.
-          sudo chown -R "$(id -u):$(id -g)" build/output/
-          sudo chmod -R a+rX build/output/
-          ls -la build/output/
-          # zip is friendly for Windows users who download the artifact
+          set -euo pipefail
+
           cd build/output
-          zip -9 lumina-os-iso.zip lumina-os-${{ steps.ver.outputs.version }}-x86_64.iso \
-                                    lumina-os-${{ steps.ver.outputs.version }}-x86_64.iso.sha256
-          ls -la
 
-      # --------------------------------------------------------------------
+          ISO="nozhat-${BUILD_VERSION}-x86_64.iso"
+          CHECKSUM="${ISO}.sha256"
+
+          chmod a+r "$ISO" "$CHECKSUM"
+          zip -9 "nozhat-${BUILD_VERSION}-iso.zip" "$ISO" "$CHECKSUM"
+
+          ls -lah
+
       - name: Upload workflow artifact
         uses: actions/upload-artifact@v4
         with:
-          name: lumina-os-${{ steps.ver.outputs.version }}-iso
+          name: nozhat-${{ steps.ver.outputs.version }}-iso
           path: |
-            build/output/lumina-os-${{ steps.ver.outputs.version }}-x86_64.iso
-            build/output/lumina-os-${{ steps.ver.outputs.version }}-x86_64.iso.sha256
+            build/output/nozhat-${{ steps.ver.outputs.version }}-x86_64.iso
+            build/output/nozhat-${{ steps.ver.outputs.version }}-x86_64.iso.sha256
+            build/output/nozhat-${{ steps.ver.outputs.version }}-iso.zip
           retention-days: 90
-          compression-level: 0   # already a binary blob; no point re-compressing
+          compression-level: 0
 
-      # --------------------------------------------------------------------
-      # Release: only when this is a tag push (v1.0.0, v1.1.0, etc.)
       - name: Create GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            build/output/lumina-os-${{ steps.ver.outputs.version }}-x86_64.iso
-            build/output/lumina-os-${{ steps.ver.outputs.version }}-x86_64.iso.sha256
-          name: LuminaOS ${{ steps.ver.outputs.version }}
+            build/output/nozhat-${{ steps.ver.outputs.version }}-x86_64.iso
+            build/output/nozhat-${{ steps.ver.outputs.version }}-x86_64.iso.sha256
+            build/output/nozhat-${{ steps.ver.outputs.version }}-iso.zip
+          name: NOZHAT ${{ steps.ver.outputs.version }}
           body: |
-            ## LuminaOS ${{ steps.ver.outputs.version }}
+            ## NOZHAT ${{ steps.ver.outputs.version }}
 
             **Downloads:**
-            - `lumina-os-${{ steps.ver.outputs.version }}-x86_64.iso` — bootable hybrid ISO (~250 MB)
-            - `.sha256` — checksum
+            - `nozhat-${{ steps.ver.outputs.version }}-x86_64.iso` — hybrid ISO image
+            - `nozhat-${{ steps.ver.outputs.version }}-x86_64.iso.sha256` — SHA-256 checksum
+            - `nozhat-${{ steps.ver.outputs.version }}-iso.zip` — ISO and checksum archive
 
-            **Flash to USB:**
+            **Verify the download:**
+
             ```bash
-            sha256sum -c lumina-os-*.sha256
-            dd if=lumina-os-*.iso of=/dev/sdX bs=4M conv=fsync status=progress
+            sha256sum -c nozhat-${{ steps.ver.outputs.version }}-x86_64.iso.sha256
             ```
 
-            Or use [Rufus](https://rufus.ie) on Windows.
+            On Windows, use Rufus to write the ISO to a USB drive.
 
-            **What's new:** See [CHANGELOG](https://github.com/${{ github.repository }}/blob/main/docs/CHANGELOG.md) if present.
+            **Important:** A successful build does not prove that the ISO boots correctly. BIOS and UEFI boot testing is still required.
 
             ---
             Built by GitHub Actions run ${{ github.run_id }}.
@@ -137,12 +152,10 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-      # --------------------------------------------------------------------
       - name: Notify on failure
         if: failure()
         run: |
-          echo "::error::ISO build failed — check the logs above for the failing step."
-          echo "Common causes:"
-          echo "  1. Network error pulling apk packages — re-run the workflow."
-          echo "  2. A package name in build/apks.list has been removed from Alpine — edit the file."
-          echo "  3. Disk full on the runner — re-run; ephemeral."
+          echo "::error::NOZHAT ISO build failed."
+          echo "Check the logs for the first failing step."
+          echo "Possible causes include unavailable Alpine packages,"
+          echo "kernel/initramfs configuration errors, or ISO assembly failures."
