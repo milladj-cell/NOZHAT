@@ -1,0 +1,218 @@
+
+name: NOZHAT Virtual Boot Test
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: "GitHub Actions build run ID"
+        required: true
+        default: "46715377205"
+        type: string
+      artifact_name:
+        description: "ISO artifact name"
+        required: true
+        default: "nozhat-1.0.0-iso"
+        type: string
+
+permissions:
+  actions: read
+  contents: read
+
+concurrency:
+  group: nozhat-virtual-boot-test
+  cancel-in-progress: false
+
+jobs:
+  boot-test:
+    name: Boot NOZHAT ISO with QEMU
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+
+    steps:
+      - name: Validate inputs
+        env:
+          RUN_ID: ${{ inputs.run_id }}
+        run: |
+          set -euo pipefail
+
+          if ! [[ "$RUN_ID" =~ ^[0-9]+$ ]]; then
+            echo "::error::Invalid workflow run ID"
+            exit 1
+          fi
+
+      - name: Install QEMU and image tools
+        run: |
+          set -euo pipefail
+
+          sudo apt-get update
+          sudo apt-get install -y \
+            qemu-system-x86 \
+            imagemagick
+
+      - name: Download existing ISO artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ inputs.run_id }}
+          ARTIFACT_NAME: ${{ inputs.artifact_name }}
+        run: |
+          set -euo pipefail
+
+          mkdir -p iso-artifact
+
+          gh run download "$RUN_ID" \
+            --repo "$GITHUB_REPOSITORY" \
+            --name "$ARTIFACT_NAME" \
+            --dir iso-artifact
+
+          ISO="$(find iso-artifact -maxdepth 2 -type f \
+            -name '*.iso' -print -quit)"
+
+          if [ -z "$ISO" ]; then
+            echo "::error::ISO file not found in artifact"
+            exit 1
+          fi
+
+          echo "ISO_PATH=$ISO" >> "$GITHUB_ENV"
+
+          ls -lh "$ISO"
+
+      - name: Verify ISO checksum
+        run: |
+          set -euo pipefail
+
+          CHECKSUM="${ISO_PATH}.sha256"
+
+          if [ ! -s "$CHECKSUM" ]; then
+            echo "::error::Checksum file not found"
+            exit 1
+          fi
+
+          cd "$(dirname "$ISO_PATH")"
+          sha256sum -c "$(basename "$CHECKSUM")"
+
+      - name: Boot ISO with QEMU
+        id: boot
+        run: |
+          set -euo pipefail
+
+          echo "Starting NOZHAT in QEMU..."
+          echo "Boot mode: BIOS"
+          echo "Memory: 4096 MB"
+          echo "CPU cores: 2"
+
+          qemu-system-x86_64 \
+            -machine pc \
+            -accel tcg,thread=multi \
+            -cpu max \
+            -m 4096 \
+            -smp 2 \
+            -vga std \
+            -display none \
+            -monitor unix:/tmp/nozhat-monitor,server,nowait \
+            -serial file:/tmp/nozhat-serial.log \
+            -cdrom "$ISO_PATH" \
+            -boot order=d \
+            -nic user,model=e1000 \
+            -no-reboot \
+            -no-shutdown \
+            > /tmp/nozhat-qemu.log 2>&1 &
+
+          QEMU_PID=$!
+          echo "$QEMU_PID" > /tmp/nozhat-qemu.pid
+
+          cleanup() {
+            if kill -0 "$QEMU_PID" 2>/dev/null; then
+              kill "$QEMU_PID" || true
+              wait "$QEMU_PID" 2>/dev/null || true
+            fi
+          }
+          trap cleanup EXIT
+
+          echo "Waiting 150 seconds for boot..."
+          sleep 150
+
+          if ! kill -0 "$QEMU_PID" 2>/dev/null; then
+            echo "::error::QEMU exited unexpectedly"
+            cat /tmp/nozhat-qemu.log || true
+            exit 1
+          fi
+
+          echo "QEMU is still running."
+
+          python3 <<'PY'
+          import socket
+          import time
+          import os
+
+          path = "/tmp/nozhat-monitor"
+          sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+
+          for attempt in range(30):
+              try:
+                  sock.connect(path)
+                  break
+              except OSError:
+                  time.sleep(1)
+          else:
+              raise SystemExit("Could not connect to QEMU monitor")
+
+          sock.settimeout(2)
+
+          try:
+              sock.recv(4096)
+          except socket.timeout:
+              pass
+
+          sock.sendall(b"screendump /tmp/nozhat-boot.ppm\n")
+          time.sleep(3)
+
+          try:
+              print(sock.recv(4096).decode(errors="replace"))
+          except socket.timeout:
+              pass
+
+          sock.close()
+
+          if not os.path.exists("/tmp/nozhat-boot.ppm"):
+              raise SystemExit("QEMU screenshot was not created")
+
+          print("Boot screenshot captured.")
+          PY
+
+          convert /tmp/nozhat-boot.ppm \
+            /tmp/nozhat-boot.png
+
+          test -s /tmp/nozhat-boot.png
+
+          echo "QEMU boot test completed."
+
+      - name: Upload boot screenshots and logs
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: nozhat-virtual-boot-report
+          path: |
+            /tmp/nozhat-boot.png
+            /tmp/nozhat-boot.ppm
+            /tmp/nozhat-qemu.log
+            /tmp/nozhat-serial.log
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Test summary
+        if: always()
+        run: |
+          {
+            echo "## NOZHAT Virtual Boot Test"
+            echo ""
+            echo "- Emulator: QEMU"
+            echo "- Boot mode: BIOS"
+            echo "- RAM: 4096 MB"
+            echo "- CPUs: 2"
+            echo "- Test duration: 150 seconds"
+            echo ""
+            echo "The screenshot and logs are available in the workflow artifacts."
+            echo ""
+            echo "A running QEMU process does not by itself prove that the desktop loaded successfully."
+          } >> "$GITHUB_STEP_SUMMARY"
