@@ -1,5 +1,4 @@
 
-
 name: Build NOZHAT ISO
 
 on:
@@ -11,7 +10,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Optional version override (default: VERSION file)'
+        description: 'Optional version override'
         required: false
         type: string
 
@@ -29,7 +28,7 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 1
 
@@ -71,18 +70,14 @@ jobs:
         run: |
           set -euo pipefail
 
-          if [ ! -d build/output ]; then
-            echo "::error::Build output directory does not exist."
-            exit 1
-          fi
+          test -d build/output
 
           sudo chown -R "$(id -u):$(id -g)" build/output/
           sudo chmod -R u+rwX,go+rX build/output/
 
-          echo "Output ownership fixed:"
           ls -lah build/output/
 
-      - name: Verify artifact exists
+      - name: Verify ISO and checksum
         env:
           BUILD_VERSION: ${{ steps.ver.outputs.version }}
         run: |
@@ -91,11 +86,11 @@ jobs:
           ISO="build/output/nozhat-${BUILD_VERSION}-x86_64.iso"
           CHECKSUM="${ISO}.sha256"
 
-          echo "Checking generated files..."
-          ls -lah build/output/
-
           test -s "$ISO"
           test -s "$CHECKSUM"
+
+          cd build/output
+          sha256sum -c "$(basename "$CHECKSUM")"
 
           SIZE="$(du -h "$ISO" | cut -f1)"
 
@@ -105,34 +100,18 @@ jobs:
             echo "| File | Size |"
             echo "|------|------|"
             echo "| nozhat-${BUILD_VERSION}-x86_64.iso | $SIZE |"
+            echo ""
+            echo "SHA256 verification: **Passed**"
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Prepare download archive
-        env:
-          BUILD_VERSION: ${{ steps.ver.outputs.version }}
-        run: |
-          set -euo pipefail
-
-          cd build/output
-
-          ISO="nozhat-${BUILD_VERSION}-x86_64.iso"
-          CHECKSUM="${ISO}.sha256"
-
-          test -s "$ISO"
-          test -s "$CHECKSUM"
-
-          zip -9 "nozhat-${BUILD_VERSION}-iso.zip" "$ISO" "$CHECKSUM"
-
-          ls -lah
-
-      - name: Upload workflow artifact
-        uses: actions/upload-artifact@v4
+      - name: Upload ISO artifact
+        uses: actions/upload-artifact@v6
         with:
           name: nozhat-${{ steps.ver.outputs.version }}-iso
           path: |
             build/output/nozhat-${{ steps.ver.outputs.version }}-x86_64.iso
             build/output/nozhat-${{ steps.ver.outputs.version }}-x86_64.iso.sha256
-            build/output/nozhat-${{ steps.ver.outputs.version }}-iso.zip
+          if-no-files-found: error
           retention-days: 90
           compression-level: 0
 
@@ -143,27 +122,23 @@ jobs:
           files: |
             build/output/nozhat-${{ steps.ver.outputs.version }}-x86_64.iso
             build/output/nozhat-${{ steps.ver.outputs.version }}-x86_64.iso.sha256
-            build/output/nozhat-${{ steps.ver.outputs.version }}-iso.zip
           name: NOZHAT ${{ steps.ver.outputs.version }}
           body: |
             ## NOZHAT ${{ steps.ver.outputs.version }}
 
             **Downloads:**
-            - `nozhat-${{ steps.ver.outputs.version }}-x86_64.iso` — hybrid ISO image
-            - `nozhat-${{ steps.ver.outputs.version }}-x86_64.iso.sha256` — SHA-256 checksum
-            - `nozhat-${{ steps.ver.outputs.version }}-iso.zip` — ISO and checksum archive
+            - NOZHAT ISO image
+            - SHA256 checksum
 
-            **Verify the download:**
+            **Verify on Linux:**
 
             ```bash
             sha256sum -c nozhat-${{ steps.ver.outputs.version }}-x86_64.iso.sha256
             ```
 
-            On Windows, use Rufus to write the ISO to a USB drive.
+            A successful build does not guarantee successful boot.
+            Test BIOS and UEFI before release.
 
-            **Important:** A successful build does not prove that the ISO boots correctly. BIOS and UEFI boot testing is still required.
-
-            ---
             Built by GitHub Actions run ${{ github.run_id }}.
           draft: false
           prerelease: false
@@ -174,6 +149,4 @@ jobs:
         if: failure()
         run: |
           echo "::error::NOZHAT ISO build failed."
-          echo "Check the logs for the first failing step."
-          echo "Possible causes include unavailable Alpine packages,"
-          echo "kernel/initramfs configuration errors, or ISO assembly failures."
+          echo "Check the first failing step in the logs."
