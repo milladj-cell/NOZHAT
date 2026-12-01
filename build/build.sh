@@ -2,7 +2,7 @@
 #!/bin/sh
 # ============================================================================
 # NOZHAT - Alpine Linux ISO builder
-# Builds a BIOS + UEFI hybrid ISO with a custom Live Boot initramfs.
+# BIOS + UEFI hybrid ISO with custom Live Boot initramfs.
 # Base: Alpine Linux 3.24
 # ============================================================================
 
@@ -109,7 +109,17 @@ echo "==> Bootstrapping Alpine root filesystem"
 
 mkdir -p "$ROOTFS/etc/apk/keys"
 
-cp /etc/apk/keys/* "$ROOTFS/etc/apk/keys/" 2>/dev/null || true
+if ! find /etc/apk/keys -maxdepth 1 -type f | grep -q .; then
+    echo "ERROR: No Alpine APK signing keys found on the build host."
+    exit 1
+fi
+
+cp -a /etc/apk/keys/. "$ROOTFS/etc/apk/keys/"
+
+if ! find "$ROOTFS/etc/apk/keys" -maxdepth 1 -type f | grep -q .; then
+    echo "ERROR: Alpine APK signing keys were not copied."
+    exit 1
+fi
 
 cat > "$ROOTFS/etc/apk/repositories" <<EOF
 https://dl-cdn.alpinelinux.org/alpine/v${ALPINE_BRANCH}/main
@@ -192,10 +202,18 @@ echo "==> Configuring OpenRC services"
 
 for svc in \
     devfs dmesg mdev hwclock modules sysctl hostname bootmisc syslog \
-    networking dbus elogind networkmanager polkit ly pipewire
+    networking dbus elogind networkmanager polkit ly \
+    lumina-first-boot lumina-optimize
 do
     if [ -x "$ROOTFS/etc/init.d/$svc" ]; then
-        chroot "$ROOTFS" rc-update add "$svc" default 2>/dev/null || true
+        chroot "$ROOTFS" rc-update add "$svc" default
+    else
+        case "$svc" in
+            lumina-first-boot|lumina-optimize)
+                echo "ERROR: Required NOZHAT service is missing: $svc"
+                exit 1
+                ;;
+        esac
     fi
 done
 
@@ -213,11 +231,37 @@ chroot "$ROOTFS" sh -c '
     for group in input video audio plugdev; do
         addgroup lumina "$group" 2>/dev/null || true
     done
-' || true
+'
+
+if [ ! -d "$ROOTFS/home/lumina" ]; then
+    echo "ERROR: Live user home directory was not created."
+    exit 1
+fi
 
 # ---------------------------------------------------------------------------
-# 10. Configure init and virtual terminals
+# 10. Install desktop configuration for the live user
 # ---------------------------------------------------------------------------
+
+echo "==> Installing desktop configuration"
+
+if [ -d "$ROOTFS/root/.config" ]; then
+    mkdir -p "$ROOTFS/home/lumina/.config"
+
+    cp -a "$ROOTFS/root/.config/." \
+        "$ROOTFS/home/lumina/.config/"
+
+    chroot "$ROOTFS" chown -R lumina:lumina \
+        /home/lumina/.config
+else
+    echo "ERROR: Desktop configuration directory is missing."
+    exit 1
+fi
+
+# ---------------------------------------------------------------------------
+# 11. Configure init and virtual terminals
+# ---------------------------------------------------------------------------
+
+echo "==> Configuring virtual terminals"
 
 cat > "$ROOTFS/etc/inittab" <<'EOF'
 ::sysinit:/sbin/openrc sysinit
@@ -225,13 +269,14 @@ cat > "$ROOTFS/etc/inittab" <<'EOF'
 ::wait:/sbin/openrc default
 
 tty1::respawn:/sbin/getty 38400 tty1
-tty2::respawn:/sbin/getty 38400 tty2
 
 ::shutdown:/sbin/openrc shutdown
 EOF
 
+# Ly owns TTY2. Do not start a second getty on that terminal.
+
 # ---------------------------------------------------------------------------
-# 11. Configure custom NOZHAT initramfs
+# 12. Configure custom NOZHAT initramfs
 # ---------------------------------------------------------------------------
 
 echo "==> Preparing custom Live Boot initramfs"
@@ -266,7 +311,7 @@ features="ata base ide scsi usb virtio squashfs vfat fs-uuid nozhat"
 EOF
 
 # ---------------------------------------------------------------------------
-# 12. Generate initramfs with custom /init
+# 13. Generate initramfs with custom /init
 # ---------------------------------------------------------------------------
 
 KERNEL_VER="$(ls "$ROOTFS/lib/modules" 2>/dev/null | head -n 1)"
@@ -285,7 +330,7 @@ chroot "$ROOTFS" mkinitfs \
     "$KERNEL_VER"
 
 # ---------------------------------------------------------------------------
-# 13. Verify kernel and initramfs
+# 14. Verify kernel and initramfs
 # ---------------------------------------------------------------------------
 
 KERNEL_FILE="$ROOTFS/boot/vmlinuz-lts"
@@ -312,7 +357,7 @@ if [ ! -s "$INITRAMFS_FILE" ]; then
 fi
 
 # ---------------------------------------------------------------------------
-# 14. Build SquashFS
+# 15. Build SquashFS
 # ---------------------------------------------------------------------------
 
 echo "==> Building compressed SquashFS image"
@@ -324,7 +369,7 @@ mksquashfs "$ROOTFS" "$SQUASHFS" \
     -no-progress
 
 # ---------------------------------------------------------------------------
-# 15. Prepare ISO directory
+# 16. Prepare ISO directory
 # ---------------------------------------------------------------------------
 
 echo "==> Preparing ISO filesystem"
@@ -339,7 +384,7 @@ cp "$INITRAMFS_FILE" "$ISO_ROOT/boot/initramfs"
 cp "$SQUASHFS" "$ISO_ROOT/lumina/lumina.squashfs"
 
 # ---------------------------------------------------------------------------
-# 16. BIOS bootloader configuration
+# 17. BIOS bootloader configuration
 # ---------------------------------------------------------------------------
 
 cat > "$ISO_ROOT/boot/syslinux/isolinux.cfg" <<'EOF'
@@ -370,7 +415,7 @@ cp "$ISO_ROOT/boot/syslinux/isolinux.cfg" \
    "$ISO_ROOT/boot/syslinux/syslinux.cfg"
 
 # ---------------------------------------------------------------------------
-# 17. Locate Syslinux boot files
+# 18. Locate Syslinux boot files
 # ---------------------------------------------------------------------------
 
 SYSLINUX_DIR=""
@@ -412,7 +457,7 @@ if [ ! -s "$ISO_ROOT/boot/syslinux/isolinux.bin" ]; then
 fi
 
 # ---------------------------------------------------------------------------
-# 18. Build GRUB EFI executable
+# 19. Build GRUB EFI executable
 # ---------------------------------------------------------------------------
 
 echo "==> Building UEFI bootloader"
@@ -457,7 +502,7 @@ if [ ! -s "$ISO_ROOT/efi/boot/bootx64.efi" ]; then
 fi
 
 # ---------------------------------------------------------------------------
-# 19. Create a FAT EFI System Partition image
+# 20. Create a FAT EFI System Partition image
 # ---------------------------------------------------------------------------
 
 echo "==> Creating EFI System Partition image"
@@ -475,7 +520,7 @@ mcopy -i "$EFI_IMAGE" \
     ::/EFI/BOOT/BOOTX64.EFI
 
 # ---------------------------------------------------------------------------
-# 20. Create hybrid BIOS + UEFI ISO
+# 21. Create hybrid BIOS + UEFI ISO
 # ---------------------------------------------------------------------------
 
 echo "==> Assembling hybrid ISO"
@@ -531,7 +576,7 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-# 21. Verify output and create checksum
+# 22. Verify output and create checksum
 # ---------------------------------------------------------------------------
 
 if [ ! -s "$OUTPUT_DIR/$ISO_NAME" ]; then
@@ -544,7 +589,7 @@ fi
     sha256sum "$ISO_NAME" > "$ISO_NAME.sha256"
 )
 
-chmod -R a+rX "$OUTPUT_DIR" 2>/dev/null || true
+chmod -R a+rX "$OUTPUT_DIR"
 
 echo
 echo "============================================================"
