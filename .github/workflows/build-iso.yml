@@ -1,3 +1,5 @@
+
+
 name: Build NOZHAT ISO
 
 on:
@@ -65,6 +67,21 @@ jobs:
             alpine:3.24 \
             sh build/build.sh
 
+      - name: Fix output ownership
+        run: |
+          set -euo pipefail
+
+          if [ ! -d build/output ]; then
+            echo "::error::Build output directory does not exist."
+            exit 1
+          fi
+
+          sudo chown -R "$(id -u):$(id -g)" build/output/
+          sudo chmod -R u+rwX,go+rX build/output/
+
+          echo "Output ownership fixed:"
+          ls -lah build/output/
+
       - name: Verify artifact exists
         env:
           BUILD_VERSION: ${{ steps.ver.outputs.version }}
@@ -101,7 +118,9 @@ jobs:
           ISO="nozhat-${BUILD_VERSION}-x86_64.iso"
           CHECKSUM="${ISO}.sha256"
 
-          chmod a+r "$ISO" "$CHECKSUM"
+          test -s "$ISO"
+          test -s "$CHECKSUM"
+
           zip -9 "nozhat-${BUILD_VERSION}-iso.zip" "$ISO" "$CHECKSUM"
 
           ls -lah
