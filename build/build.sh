@@ -1,44 +1,55 @@
+
 #!/bin/sh
 # ============================================================================
-#  LuminaOS — ISO build script
-#  Runs inside an alpine:3.20 container (or Alpine host) and produces
-#  a bootable hybrid ISO at build/output/lumina-os-<ver>-x86_64.iso
+# NOZHAT - Alpine Linux ISO builder
+# Builds a BIOS + UEFI hybrid ISO with a custom Live Boot initramfs.
 # ============================================================================
+
 set -eu
 
-# --- paths ------------------------------------------------------------------
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$HERE/.." && pwd)"
 OVERLAY="$HERE/overlay"
 APKS_LIST="$HERE/apks.list"
-OUTPUT_DIR="$ROOT/build/output"
-WORK_DIR="$ROOT/build/work"
-VERSION="$(cat "$ROOT/VERSION" 2>/dev/null || echo "1.0.0")"
+OUTPUT_DIR="$HERE/output"
+WORK_DIR="$HERE/work"
+
+VERSION="${VERSION:-$(cat "$ROOT/VERSION" 2>/dev/null || echo "1.0.0")}"
 ARCH="${ARCH:-x86_64}"
-ISO_NAME="lumina-os-${VERSION}-${ARCH}.iso"
+ISO_NAME="nozhat-${VERSION}-${ARCH}.iso"
 
-# --- banner -----------------------------------------------------------------
-cat <<EOF
+ROOTFS="$WORK_DIR/rootfs"
+ISO_ROOT="$WORK_DIR/iso"
+SQUASHFS="$WORK_DIR/nozhat.squashfs"
 
-================================================================
-  LuminaOS build
-  Version : $VERSION
-  Arch    : $ARCH
-  Output  : $OUTPUT_DIR/$ISO_NAME
-================================================================
+echo
+echo "============================================================"
+echo " NOZHAT ISO Builder"
+echo " Version : $VERSION"
+echo " Arch    : $ARCH"
+echo "============================================================"
+echo
 
-EOF
+# ---------------------------------------------------------------------------
+# 1. Check build environment
+# ---------------------------------------------------------------------------
 
-# --- 1. Make sure we are on Alpine -----------------------------------------
 if ! grep -qi alpine /etc/os-release 2>/dev/null; then
-    echo "ERROR: this script must run inside an Alpine container or host."
-    echo "       Try: docker run --rm --privileged -v \"\$PWD\":/work -w /work \\"
-    echo "             alpine:3.20 sh build/build.sh"
+    echo "ERROR: Run this script inside an Alpine Linux environment."
     exit 1
 fi
 
-# --- 2. Install build deps --------------------------------------------------
-echo "==> [1/7] Installing build dependencies"
+if [ "$ARCH" != "x86_64" ]; then
+    echo "ERROR: This build currently supports x86_64 only."
+    exit 1
+fi
+
+# ---------------------------------------------------------------------------
+# 2. Install build dependencies
+# ---------------------------------------------------------------------------
+
+echo "==> Installing build dependencies"
+
 apk update
 apk add --no-cache \
     alpine-sdk \
@@ -57,25 +68,36 @@ apk add --no-cache \
     findutils \
     ca-certificates \
     brotli \
-    zstd
+    zstd \
+    coreutils \
+    grep \
+    sed \
+    tar
 
-# --- 3. Prepare overlay -----------------------------------------------------
-echo "==> [2/7] Preparing overlay filesystem"
-ROOTFS="$WORK_DIR/rootfs"
+# ---------------------------------------------------------------------------
+# 3. Prepare workspace
+# ---------------------------------------------------------------------------
+
+echo "==> Preparing workspace"
+
 rm -rf "$WORK_DIR"
-mkdir -p "$ROOTFS"
+mkdir -p "$ROOTFS" "$OUTPUT_DIR"
 
-# 3a. Bootstrap a minimal Alpine rootfs via apk --initdb
-echo "==> [3/7] Bootstrapping Alpine rootfs"
+# ---------------------------------------------------------------------------
+# 4. Bootstrap Alpine root filesystem
+# ---------------------------------------------------------------------------
+
+echo "==> Bootstrapping Alpine root filesystem"
+
 mkdir -p "$ROOTFS/etc/apk/keys"
-# CRITICAL: copy Alpine signing keys so apk trusts the package indices
+
 cp /etc/apk/keys/* "$ROOTFS/etc/apk/keys/" 2>/dev/null || true
-# Explicitly enable both main and community for v3.20 — do not rely on the
-# host's repositories file, because some alpine:3.20 images only ship `main`.
-cat > "$ROOTFS/etc/apk/repositories" <<EOF
+
+cat > "$ROOTFS/etc/apk/repositories" <<'EOF'
 https://dl-cdn.alpinelinux.org/alpine/v3.20/main
 https://dl-cdn.alpinelinux.org/alpine/v3.20/community
 EOF
+
 apk --root "$ROOTFS" --initdb --no-cache add \
     alpine-base \
     busybox \
@@ -85,102 +107,144 @@ apk --root "$ROOTFS" --initdb --no-cache add \
     musl-utils \
     gcompat
 
-# 3b. Add the kernel + firmware (meta linux-firmware pulls in all sub-packages)
-echo "==> [4/7] Installing package list from $APKS_LIST"
+# ---------------------------------------------------------------------------
+# 5. Install system packages
+# ---------------------------------------------------------------------------
 
-# Tolerant installer: try a BULK install first (fast + atomic).  If the bulk
-# install fails because some packages are missing, parse the error, drop the
-# missing packages, and retry.  This is much more reliable than per-package
-# install because per-package install leaves the apk database in a bad state
-# after the first failure and every subsequent install also fails.
-MISSING_LOG="$WORK_DIR/missing-packages.log"
-: > "$MISSING_LOG"
+echo "==> Reading package list"
 
-# Read all non-comment, non-blank lines from apks.list
 PKGS=""
-while IFS= read -r line; do
+
+while IFS= read -r line || [ -n "$line" ]; do
     line="${line%%#*}"
     line="$(echo "$line" | tr -d '[:space:]')"
+
     [ -z "$line" ] && continue
+
     PKGS="$PKGS $line"
 done < "$APKS_LIST"
 
-# Also include kernel + firmware explicitly
+# Kernel and firmware are mandatory.
 PKGS="linux-lts linux-firmware $PKGS"
 
-echo "  Bulk-installing $(echo $PKGS | wc -w) packages ..."
+MISSING_LOG="$WORK_DIR/missing-packages.log"
+: > "$MISSING_LOG"
+
 ATTEMPTS=0
-MAX_ATTEMPTS=8
-while [ $ATTEMPTS -lt $MAX_ATTEMPTS ]; do
+MAX_ATTEMPTS=10
+INSTALL_OK=0
+
+echo "==> Installing requested packages"
+
+while [ "$ATTEMPTS" -lt "$MAX_ATTEMPTS" ]; do
     ATTEMPTS=$((ATTEMPTS + 1))
-    ERRORS=$(apk --root "$ROOTFS" --no-cache add $PKGS 2>&1) && {
-        echo "  [+] bulk install succeeded on attempt $ATTEMPTS"
+
+    if apk --root "$ROOTFS" --no-cache add $PKGS; then
+        INSTALL_OK=1
         break
-    }
-    # Parse out the missing package names from the error
-    NEW_MISSING=$(echo "$ERRORS" | grep -oE '  [a-zA-Z0-9_.+-]+ \(no such package\):' | sed -E 's/^  //; s/ \(no such package\)://')
-    if [ -z "$NEW_MISSING" ]; then
-        # No (no such package) errors found — something else broke.
-        echo "$ERRORS" | tail -10
-        echo "  [!] bulk install failed for non-missing-package reason (see above)."
-        break
+    else
+        INSTALL_OUTPUT="$WORK_DIR/apk-error.log"
+        apk --root "$ROOTFS" --no-cache add $PKGS > "$INSTALL_OUTPUT" 2>&1 || true
     fi
-    echo "  [!] attempt $ATTEMPTS: missing $(echo $NEW_MISSING | tr '\n' ' ')"
+
+    NEW_MISSING="$(
+        grep -oE '[a-zA-Z0-9_.+-]+ \(no such package\)' \
+            "$INSTALL_OUTPUT" 2>/dev/null |
+        sed 's/ (no such package)//' |
+        sort -u
+    )"
+
+    if [ -z "$NEW_MISSING" ]; then
+        echo "ERROR: Package installation failed."
+        cat "$INSTALL_OUTPUT"
+        exit 1
+    fi
+
+    echo "WARNING: These packages are unavailable in the configured Alpine repositories:"
+
     for missing in $NEW_MISSING; do
+        echo "  - $missing"
         echo "$missing" >> "$MISSING_LOG"
-        PKGS="$(echo " $PKGS " | sed "s/ $missing / /")"
+
+        PKGS="$(echo " $PKGS " | sed "s/ $missing / /g")"
     done
 done
 
-MISSING_COUNT=$(wc -l < "$MISSING_LOG" | tr -d ' ')
-if [ "$MISSING_COUNT" -gt 0 ]; then
+if [ "$INSTALL_OK" -ne 1 ]; then
+    echo "ERROR: Package installation did not complete successfully."
+    exit 1
+fi
+
+if [ -s "$MISSING_LOG" ]; then
     echo
-    echo "==> WARNING: $MISSING_COUNT package(s) not found in Alpine 3.20 repos:"
-    sort -u "$MISSING_LOG" | sed 's/^/      - /'
-    echo "    These were skipped. Edit build/apks.list if you need them."
+    echo "WARNING: Some optional packages were skipped:"
+    sort -u "$MISSING_LOG"
     echo
 fi
 
-# 3d. Copy our overlay on top
-echo "==> [5/7] Applying LuminaOS overlay"
+# ---------------------------------------------------------------------------
+# 6. Apply NOZHAT overlay
+# ---------------------------------------------------------------------------
+
+echo "==> Applying system overlay"
+
 cp -a "$OVERLAY/." "$ROOTFS/"
 
-# 3e. Identity / branding
+# ---------------------------------------------------------------------------
+# 7. System identity
+# ---------------------------------------------------------------------------
+
 mkdir -p "$ROOTFS/etc"
+
 cat > "$ROOTFS/etc/os-release" <<EOF
-NAME="LuminaOS"
-ID=lumina
+NAME="NOZHAT"
+ID=nozhat
 ID_LIKE=alpine
 VERSION="$VERSION"
 VERSION_ID="$(echo "$VERSION" | cut -d. -f1,2)"
-PRETTY_NAME="LuminaOS $VERSION (Aether)"
+PRETTY_NAME="NOZHAT $VERSION"
 ANSI_COLOR="0;36"
-HOME_URL="https://github.com/salom600/LuminaOS"
-BUG_REPORT_URL="https://github.com/salom600/LuminaOS/issues"
+HOME_URL="https://github.com/milladj-cell/NOZHAT"
+BUG_REPORT_URL="https://github.com/milladj-cell/NOZHAT/issues"
 EOF
 
-echo "lumina-live" > "$ROOTFS/etc/hostname"
+echo "nozhat-live" > "$ROOTFS/etc/hostname"
 
-# 3f. Enable OpenRC services
-for svc in devfs dmesg mdev hwclock modules sysctl hostname bootmisc syslog \
-           networking dbus elogind networkmanager polkit ly pipewire; do
+# ---------------------------------------------------------------------------
+# 8. Enable OpenRC services
+# ---------------------------------------------------------------------------
+
+echo "==> Configuring OpenRC services"
+
+for svc in \
+    devfs dmesg mdev hwclock modules sysctl hostname bootmisc syslog \
+    networking dbus elogind networkmanager polkit ly pipewire
+do
     if [ -x "$ROOTFS/etc/init.d/$svc" ]; then
         chroot "$ROOTFS" rc-update add "$svc" default 2>/dev/null || true
     fi
 done
 
-# 3g. Set up the live user
+# ---------------------------------------------------------------------------
+# 9. Configure live user
+# ---------------------------------------------------------------------------
+
+echo "==> Configuring live user"
+
 chroot "$ROOTFS" sh -c '
-    adduser -D -G wheel -s /bin/sh lumina
+    adduser -D -G wheel -s /bin/sh lumina 2>/dev/null || true
     echo "lumina:lumina" | chpasswd
     echo "root:root" | chpasswd
-    addgroup lumina input
-    addgroup lumina video
-    addgroup lumina audio
-    addgroup lumina plugdev
-' 2>/dev/null || true
 
-# 3h. Live-session /etc/inittab (only 2 ttys)
+    for group in input video audio plugdev; do
+        addgroup lumina "$group" 2>/dev/null || true
+    done
+' || true
+
+# ---------------------------------------------------------------------------
+# 10. Configure init and virtual terminals
+# ---------------------------------------------------------------------------
+
 cat > "$ROOTFS/etc/inittab" <<'EOF'
 ::sysinit:/sbin/openrc sysinit
 ::sysinit:/sbin/openrc boot
@@ -192,201 +256,330 @@ tty2::respawn:/sbin/getty 38400 tty2
 ::shutdown:/sbin/openrc shutdown
 EOF
 
-# 3i. mkinitfs config — include kernel modules needed for boot from ISO
-cat > "$ROOTFS/etc/mkinitfs/mkinitfs.conf" <<'EOF'
-features="ata base ide scsi usb virtio ext4 squashfs iso9660 vfat fs-uuid resume"
+# ---------------------------------------------------------------------------
+# 11. Configure custom NOZHAT initramfs
+# ---------------------------------------------------------------------------
+
+echo "==> Preparing custom Live Boot initramfs"
+
+INIT_SCRIPT="$ROOTFS/usr/share/lumina/initramfs-init"
+
+if [ ! -f "$INIT_SCRIPT" ]; then
+    echo "ERROR: Custom initramfs script not found:"
+    echo "       $INIT_SCRIPT"
+    exit 1
+fi
+
+chmod 0755 "$INIT_SCRIPT"
+
+mkdir -p "$ROOTFS/etc/mkinitfs/features.d"
+
+# Extra kernel modules required by NOZHAT Live Boot.
+cat > "$ROOTFS/etc/mkinitfs/features.d/nozhat.modules" <<'EOF'
+kernel/fs/isofs
+kernel/fs/squashfs
+kernel/fs/overlayfs
+kernel/drivers/block/loop.ko*
+kernel/drivers/usb/host
+kernel/drivers/usb/storage
+kernel/drivers/ata
+kernel/drivers/scsi
+kernel/drivers/nvme
+kernel/drivers/mmc
 EOF
 
-# 3j. Regenerate initramfs
-# IMPORTANT: list /lib/modules *inside* the rootfs, not on the build host.
-# Otherwise we pick up the host kernel version (e.g. Ubuntu's 6.8.0-azure)
-# which doesn't exist in the chroot.
-KERNEL_VER=$(ls "$ROOTFS/lib/modules" 2>/dev/null | head -1)
+cat > "$ROOTFS/etc/mkinitfs/mkinitfs.conf" <<'EOF'
+features="ata base ide scsi usb virtio squashfs vfat fs-uuid nozhat"
+EOF
+
+# ---------------------------------------------------------------------------
+# 12. Generate initramfs with custom /init
+# ---------------------------------------------------------------------------
+
+KERNEL_VER="$(ls "$ROOTFS/lib/modules" 2>/dev/null | head -n 1)"
+
 if [ -z "$KERNEL_VER" ]; then
-    echo "ERROR: no kernel modules found in $ROOTFS/lib/modules — was linux-lts installed?"
-    exit 1
-fi
-echo "  Regenerating initramfs for kernel $KERNEL_VER"
-chroot "$ROOTFS" mkinitfs -c /etc/mkinitfs/mkinitfs.conf "$KERNEL_VER"
-
-# --- 4. Build the SquashFS --------------------------------------------------
-echo "==> [6/7] Packing rootfs into SquashFS"
-SQUASHFS="$WORK_DIR/lumina.squashfs"
-mksquashfs "$ROOTFS" "$SQUASHFS" -comp zstd -Xcompression-level 19 -noappend -no-progress
-
-# --- 5. Build the ISO -------------------------------------------------------
-echo "==> [7/7] Assembling bootable ISO"
-ISO_ROOT="$WORK_DIR/iso"
-mkdir -p "$ISO_ROOT/boot" "$ISO_ROOT/lumina" "$ISO_ROOT/efi/boot"
-
-# copy kernel + initramfs
-# Alpine installs /boot/vmlinuz-lts and mkinitfs creates /boot/initramfs-lts
-# (stable symlinks).  Prefer those; fall back to version-suffixed names.
-KERNEL_VER=$(ls "$ROOTFS/lib/modules" | head -1)
-if [ -e "$ROOTFS/boot/vmlinuz-lts" ]; then
-    cp "$ROOTFS/boot/vmlinuz-lts" "$ISO_ROOT/boot/vmlinuz"
-elif [ -e "$ROOTFS/boot/vmlinuz-$KERNEL_VER" ]; then
-    cp "$ROOTFS/boot/vmlinuz-$KERNEL_VER" "$ISO_ROOT/boot/vmlinuz"
-else
-    echo "ERROR: cannot find kernel image in $ROOTFS/boot/"
-    ls -la "$ROOTFS/boot/" 2>&1 | head -20
+    echo "ERROR: No kernel modules found."
+    echo "       Check whether linux-lts was installed."
     exit 1
 fi
 
-if [ -e "$ROOTFS/boot/initramfs-lts" ]; then
-    cp "$ROOTFS/boot/initramfs-lts" "$ISO_ROOT/boot/initramfs"
-elif [ -e "$ROOTFS/boot/initramfs-$KERNEL_VER" ]; then
-    cp "$ROOTFS/boot/initramfs-$KERNEL_VER" "$ISO_ROOT/boot/initramfs"
-else
-    echo "ERROR: cannot find initramfs in $ROOTFS/boot/"
-    ls -la "$ROOTFS/boot/" 2>&1 | head -20
+echo "==> Kernel version: $KERNEL_VER"
+
+chroot "$ROOTFS" mkinitfs \
+    -c /etc/mkinitfs/mkinitfs.conf \
+    -i /usr/share/lumina/initramfs-init \
+    "$KERNEL_VER"
+
+# ---------------------------------------------------------------------------
+# 13. Verify kernel and initramfs
+# ---------------------------------------------------------------------------
+
+KERNEL_FILE="$ROOTFS/boot/vmlinuz-lts"
+INITRAMFS_FILE="$ROOTFS/boot/initramfs-lts"
+
+if [ ! -s "$KERNEL_FILE" ]; then
+    KERNEL_FILE="$ROOTFS/boot/vmlinuz-$KERNEL_VER"
+fi
+
+if [ ! -s "$INITRAMFS_FILE" ]; then
+    INITRAMFS_FILE="$ROOTFS/boot/initramfs-$KERNEL_VER"
+fi
+
+if [ ! -s "$KERNEL_FILE" ]; then
+    echo "ERROR: Kernel image not found."
+    ls -la "$ROOTFS/boot/"
     exit 1
 fi
 
-# copy squashfs
+if [ ! -s "$INITRAMFS_FILE" ]; then
+    echo "ERROR: Initramfs image not found."
+    ls -la "$ROOTFS/boot/"
+    exit 1
+fi
+
+# ---------------------------------------------------------------------------
+# 14. Build SquashFS
+# ---------------------------------------------------------------------------
+
+echo "==> Building compressed SquashFS image"
+
+mksquashfs "$ROOTFS" "$SQUASHFS" \
+    -comp zstd \
+    -Xcompression-level 19 \
+    -noappend \
+    -no-progress
+
+# ---------------------------------------------------------------------------
+# 15. Prepare ISO directory
+# ---------------------------------------------------------------------------
+
+echo "==> Preparing ISO filesystem"
+
+mkdir -p \
+    "$ISO_ROOT/boot/syslinux" \
+    "$ISO_ROOT/lumina" \
+    "$ISO_ROOT/efi/boot"
+
+cp "$KERNEL_FILE" "$ISO_ROOT/boot/vmlinuz"
+cp "$INITRAMFS_FILE" "$ISO_ROOT/boot/initramfs"
 cp "$SQUASHFS" "$ISO_ROOT/lumina/lumina.squashfs"
 
-# bootloader config — syslinux (BIOS)
-cat > "$ISO_ROOT/boot/syslinux.cfg" <<'EOF'
-DEFAULT lumina
+# ---------------------------------------------------------------------------
+# 16. BIOS bootloader configuration
+# ---------------------------------------------------------------------------
+
+cat > "$ISO_ROOT/boot/syslinux/isolinux.cfg" <<'EOF'
+DEFAULT nozhat
 PROMPT 0
 TIMEOUT 30
 
-LABEL lumina
-    MENU LABEL ^LuminaOS (default)
+LABEL nozhat
+    MENU LABEL NOZHAT (default)
     LINUX /boot/vmlinuz
     INITRD /boot/initramfs
-    APPEND modules=loop,squashfs,sd-mod,usb-storage quiet \
-           lumina.live=/lumina/lumina.squashfs
+    APPEND quiet lumina.live=/lumina/lumina.squashfs
 
-LABEL lumina-nomodeset
-    MENU LABEL LuminaOS (nomodeset — for flickering screens)
+LABEL nozhat-safe
+    MENU LABEL NOZHAT (safe graphics)
     LINUX /boot/vmlinuz
     INITRD /boot/initramfs
-    APPEND modules=loop,squashfs,sd-mod,usb-storage quiet \
-           nomodeset lumina.live=/lumina/lumina.squashfs
+    APPEND quiet nomodeset lumina.live=/lumina/lumina.squashfs
 
-LABEL lumina-debug
-    MENU LABEL LuminaOS (debug — verbose boot)
+LABEL nozhat-debug
+    MENU LABEL NOZHAT (debug)
     LINUX /boot/vmlinuz
     INITRD /boot/initramfs
-    APPEND modules=loop,squashfs,sd-mod,usb-storage \
-           lumina.live=/lumina/lumina.squashfs
+    APPEND lumina.live=/lumina/lumina.squashfs
 EOF
 
-mkdir -p "$ISO_ROOT/boot/syslinux"
-cp "$ISO_ROOT/boot/syslinux.cfg" "$ISO_ROOT/boot/syslinux/syslinux.cfg"
-# copy syslinux files from build host
-# Alpine's syslinux package puts files under /usr/share/syslinux/.  Some
-# versions also install to /usr/lib/syslinux/.  Find the actual location
-# and fail loudly if isolinux.bin is missing — without it, xorriso can't
-# build a bootable ISO.
+cp "$ISO_ROOT/boot/syslinux/isolinux.cfg" \
+   "$ISO_ROOT/boot/syslinux/syslinux.cfg"
+
+# ---------------------------------------------------------------------------
+# 17. Locate Syslinux boot files
+# ---------------------------------------------------------------------------
+
 SYSLINUX_DIR=""
-for d in /usr/share/syslinux /usr/lib/syslinux /usr/lib/syslinux/bios; do
-    if [ -e "$d/isolinux.bin" ]; then
+
+for d in \
+    /usr/share/syslinux \
+    /usr/lib/syslinux \
+    /usr/lib/syslinux/bios
+do
+    if [ -s "$d/isolinux.bin" ]; then
         SYSLINUX_DIR="$d"
         break
     fi
 done
+
 if [ -z "$SYSLINUX_DIR" ]; then
-    echo "ERROR: isolinux.bin not found.  Install syslinux on the build host."
-    echo "  Searched: /usr/share/syslinux /usr/lib/syslinux /usr/lib/syslinux/bios"
-    find / -name isolinux.bin 2>/dev/null | head -5
-    exit 1
-fi
-echo "  Found syslinux files at: $SYSLINUX_DIR"
-for f in isolinux.bin ldlinux.c32 menu.c32 libutil.c32 libcom32.c32 vesamenu.c32; do
-    [ -e "$SYSLINUX_DIR/$f" ] && cp "$SYSLINUX_DIR/$f" "$ISO_ROOT/boot/syslinux/"
-done
-# verify isolinux.bin is non-empty
-if [ ! -s "$ISO_ROOT/boot/syslinux/isolinux.bin" ]; then
-    echo "ERROR: isolinux.bin is missing or empty after copy"
-    ls -la "$ISO_ROOT/boot/syslinux/"
+    echo "ERROR: isolinux.bin was not found."
     exit 1
 fi
 
-# bootloader config — grub (UEFI)
+for f in \
+    isolinux.bin \
+    ldlinux.c32 \
+    menu.c32 \
+    libutil.c32 \
+    libcom32.c32 \
+    vesamenu.c32
+do
+    if [ -s "$SYSLINUX_DIR/$f" ]; then
+        cp "$SYSLINUX_DIR/$f" "$ISO_ROOT/boot/syslinux/"
+    fi
+done
+
+cp "$SYSLINUX_DIR/isolinux.bin" "$ISO_ROOT/isolinux.bin"
+
+if [ ! -s "$ISO_ROOT/boot/syslinux/isolinux.bin" ]; then
+    echo "ERROR: Failed to copy isolinux.bin."
+    exit 1
+fi
+
+# ---------------------------------------------------------------------------
+# 18. Build GRUB EFI executable
+# ---------------------------------------------------------------------------
+
+echo "==> Building UEFI bootloader"
+
 cat > "$ISO_ROOT/efi/boot/grub.cfg" <<'EOF'
 set timeout=30
 set default=0
 
-menuentry "LuminaOS (default)" {
-    linux /boot/vmlinuz modules=loop,squashfs,sd-mod,usb-storage quiet \
-           lumina.live=/lumina/lumina.squashfs
+menuentry "NOZHAT (default)" {
+    search --no-floppy --file --set=root /boot/vmlinuz
+    linux /boot/vmlinuz quiet lumina.live=/lumina/lumina.squashfs
     initrd /boot/initramfs
 }
 
-menuentry "LuminaOS (nomodeset)" {
-    linux /boot/vmlinuz modules=loop,squashfs,sd-mod,usb-storage quiet \
-           nomodeset lumina.live=/lumina/lumina.squashfs
+menuentry "NOZHAT (safe graphics)" {
+    search --no-floppy --file --set=root /boot/vmlinuz
+    linux /boot/vmlinuz quiet nomodeset lumina.live=/lumina/lumina.squashfs
     initrd /boot/initramfs
 }
 
-menuentry "LuminaOS (debug)" {
-    linux /boot/vmlinuz modules=loop,squashfs,sd-mod,usb-storage \
-           lumina.live=/lumina/lumina.squashfs
+menuentry "NOZHAT (debug)" {
+    search --no-floppy --file --set=root /boot/vmlinuz
+    linux /boot/vmlinuz lumina.live=/lumina/lumina.squashfs
     initrd /boot/initramfs
 }
 EOF
 
-# build a tiny standalone GRUB EFI binary
-# Use grub-mkstandalone if available; otherwise skip UEFI boot.
-# Note: we intentionally do NOT load squashfs.mod here — the GRUB EFI
-# binary only needs to read the FAT EFI System Partition and the ISO
-# filesystem to load vmlinuz + initramfs.  The kernel then mounts the
-# squashfs.  Including squashfs.mod fails because Alpine's grub-efi
-# package doesn't ship that module file.
-if command -v grub-mkstandalone >/dev/null 2>&1; then
-    grub-mkstandalone \
-        --format x86_64-efi \
-        --output "$ISO_ROOT/efi/boot/bootx64.efi" \
-        --modules "part_gpt part_msdos fat iso9660 loopback normal \
-                   echo ls linux multiboot2 boot configfile" \
-        "boot/grub/grub.cfg=$ISO_ROOT/efi/boot/grub.cfg"
-    echo "  Built GRUB EFI binary: $(ls -la $ISO_ROOT/efi/boot/bootx64.efi | awk '{print $5}') bytes"
-else
-    echo "  WARNING: grub-mkstandalone not found — ISO will not be UEFI-bootable"
+if ! command -v grub-mkstandalone >/dev/null 2>&1; then
+    echo "ERROR: grub-mkstandalone is not available."
+    exit 1
 fi
 
-# also place an isolinux.bin at the root for xorriso's -isohybrid
-cp "$SYSLINUX_DIR/isolinux.bin" "$ISO_ROOT/isolinux.bin"
+grub-mkstandalone \
+    --format x86_64-efi \
+    --output "$ISO_ROOT/efi/boot/bootx64.efi" \
+    --modules "part_gpt part_msdos fat iso9660 search search_fs_file normal echo ls linux configfile" \
+    "boot/grub/grub.cfg=$ISO_ROOT/efi/boot/grub.cfg"
 
-# Find isohdpfx.bin for hybrid ISO (lets the ISO be dd'd to USB)
+if [ ! -s "$ISO_ROOT/efi/boot/bootx64.efi" ]; then
+    echo "ERROR: GRUB EFI executable was not created."
+    exit 1
+fi
+
+# ---------------------------------------------------------------------------
+# 19. Create a FAT EFI System Partition image
+# ---------------------------------------------------------------------------
+
+echo "==> Creating EFI System Partition image"
+
+EFI_IMAGE="$ISO_ROOT/boot/efi.img"
+
+dd if=/dev/zero of="$EFI_IMAGE" bs=1M count=16
+mkfs.vfat "$EFI_IMAGE"
+
+mmd -i "$EFI_IMAGE" ::/EFI
+mmd -i "$EFI_IMAGE" ::/EFI/BOOT
+
+mcopy -i "$EFI_IMAGE" \
+    "$ISO_ROOT/efi/boot/bootx64.efi" \
+    ::/EFI/BOOT/BOOTX64.EFI
+
+# ---------------------------------------------------------------------------
+# 20. Create hybrid BIOS + UEFI ISO
+# ---------------------------------------------------------------------------
+
+echo "==> Assembling hybrid ISO"
+
 ISOHPFPX=""
-for f in /usr/share/syslinux/isohdpfx.bin /usr/lib/syslinux/isohdpfx.bin /usr/lib/syslinux/bios/isohdpfx.bin; do
-    [ -e "$f" ] && ISOHPFPX="$f" && break
+
+for f in \
+    /usr/share/syslinux/isohdpfx.bin \
+    /usr/lib/syslinux/isohdpfx.bin \
+    /usr/lib/syslinux/bios/isohdpfx.bin
+do
+    if [ -s "$f" ]; then
+        ISOHPFPX="$f"
+        break
+    fi
 done
-cp /usr/share/syslinux/ldlinux.c32  "$ISO_ROOT/ldlinux.c32"  2>/dev/null || true
 
-# assemble ISO with xorriso (BIOS + UEFI hybrid)
 mkdir -p "$OUTPUT_DIR"
-xorriso -as mkisofs \
-    -iso-level 3 \
-    -full-iso9660-filenames \
-    -volid "LUMINAOS" \
-    -eltorito-boot boot/syslinux/isolinux.bin \
-    -eltorito-catalog boot/syslinux/boot.cat \
-    -no-emul-boot -boot-load-size 4 -boot-info-table \
-    $([ -n "$ISOHPFPX" ] && echo "-isohybrid-mbr $ISOHPFPX") \
-    -eltorito-alt-boot \
-    -e efi/boot/bootx64.efi \
-    -no-emul-boot -isohybrid-gpt-basdat \
-    -output "$OUTPUT_DIR/$ISO_NAME" \
-    "$ISO_ROOT"
 
-# sha256
-( cd "$OUTPUT_DIR" && sha256sum "$ISO_NAME" > "$ISO_NAME.sha256" )
+if [ -n "$ISOHPFPX" ]; then
+    xorriso -as mkisofs \
+        -iso-level 3 \
+        -full-iso9660-filenames \
+        -volid "NOZHAT" \
+        -eltorito-boot boot/syslinux/isolinux.bin \
+        -eltorito-catalog boot/syslinux/boot.cat \
+        -no-emul-boot \
+        -boot-load-size 4 \
+        -boot-info-table \
+        -isohybrid-mbr "$ISOHPFPX" \
+        -eltorito-alt-boot \
+        -e boot/efi.img \
+        -no-emul-boot \
+        -isohybrid-gpt-basdat \
+        -output "$OUTPUT_DIR/$ISO_NAME" \
+        "$ISO_ROOT"
+else
+    xorriso -as mkisofs \
+        -iso-level 3 \
+        -full-iso9660-filenames \
+        -volid "NOZHAT" \
+        -eltorito-boot boot/syslinux/isolinux.bin \
+        -eltorito-catalog boot/syslinux/boot.cat \
+        -no-emul-boot \
+        -boot-load-size 4 \
+        -boot-info-table \
+        -eltorito-alt-boot \
+        -e boot/efi.img \
+        -no-emul-boot \
+        -isohybrid-gpt-basdat \
+        -output "$OUTPUT_DIR/$ISO_NAME" \
+        "$ISO_ROOT"
+fi
 
-# --- 6. Summary -------------------------------------------------------------
-echo
-# Make output files world-readable so the GitHub Actions runner user can
-# access them after the Docker container exits (files are otherwise owned
-# by root inside the container).
+# ---------------------------------------------------------------------------
+# 21. Verify output and create checksum
+# ---------------------------------------------------------------------------
+
+if [ ! -s "$OUTPUT_DIR/$ISO_NAME" ]; then
+    echo "ERROR: ISO file was not created."
+    exit 1
+fi
+
+(
+    cd "$OUTPUT_DIR"
+    sha256sum "$ISO_NAME" > "$ISO_NAME.sha256"
+)
+
 chmod -R a+rX "$OUTPUT_DIR" 2>/dev/null || true
 
-echo "================================================================"
-echo "  Build complete"
-echo "  ISO    : $OUTPUT_DIR/$ISO_NAME"
-echo "  Size   : $(du -h "$OUTPUT_DIR/$ISO_NAME" | cut -f1)"
-echo "  SHA256 : $OUTPUT_DIR/$ISO_NAME.sha256"
-echo "================================================================"
+echo
+echo "============================================================"
+echo " NOZHAT build finished"
+echo " ISO    : $OUTPUT_DIR/$ISO_NAME"
+echo " Size   : $(du -h "$OUTPUT_DIR/$ISO_NAME" | cut -f1)"
+echo " SHA256 : $OUTPUT_DIR/$ISO_NAME.sha256"
+echo "============================================================"
+echo
+echo "IMPORTANT: A successful build does not prove that the ISO"
+echo "boots correctly. Test BIOS and UEFI boot before release."
