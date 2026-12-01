@@ -2,8 +2,7 @@
 #!/bin/sh
 # ============================================================================
 # NOZHAT Live Boot - Alpine Linux initramfs
-# Finds the bootable ISO, mounts the SquashFS system and creates a writable
-# OverlayFS root in RAM.
+# Locate the ISO, mount its SquashFS image and create a writable OverlayFS.
 # ============================================================================
 
 PATH=/bin:/sbin:/usr/bin:/usr/sbin
@@ -27,7 +26,6 @@ fail() {
     exec "$BB" sh
 }
 
-# Allow the kernel command line to override the SquashFS path.
 for arg in $("$BB" cat /proc/cmdline 2>/dev/null); do
     case "$arg" in
         lumina.live=/*)
@@ -36,9 +34,10 @@ for arg in $("$BB" cat /proc/cmdline 2>/dev/null); do
     esac
 done
 
-# Prepare early userspace.
-"$BB" mkdir -p /proc /sys /dev /dev/pts /dev/shm
-"$BB" mkdir -p "$MEDIA" "$LOWER" "$RAM" "$NEWROOT"
+# Prepare mount points before mounting anything.
+"$BB" mkdir -p \
+    /proc /sys /dev /dev/pts /dev/shm /run \
+    "$MEDIA" "$LOWER" "$RAM" "$NEWROOT"
 
 "$BB" mount -t proc -o nosuid,noexec,nodev proc /proc \
     || fail "Cannot mount /proc"
@@ -58,16 +57,14 @@ done
 "$BB" mount -t tmpfs -o mode=1777,nosuid,nodev \
     shm /dev/shm 2>/dev/null || true
 
-# Keep all live-media mounts below /run so they survive switch_root.
 "$BB" mount -t tmpfs -o mode=0755,nosuid,nodev \
     tmpfs /run || fail "Cannot mount /run"
 
 "$BB" mkdir -p "$MEDIA" "$LOWER" "$RAM" "$NEWROOT"
 
-# Populate device nodes.
 "$BB" mdev -s 2>/dev/null || true
 
-# Load drivers needed to discover USB, SATA, NVMe and optical media.
+# Load storage, filesystem and overlay modules.
 for module in \
     loop overlay squashfs isofs \
     usbcore xhci_pci xhci_hcd ehci_pci ehci_hcd \
@@ -79,20 +76,21 @@ do
     /sbin/modprobe "$module" 2>/dev/null || true
 done
 
-# Wait for the ISO filesystem to become available.
+log "Searching for NOZHAT installation media..."
+
 FOUND=
 COUNT=0
 
-log "Searching for NOZHAT installation media..."
-
-while [ "$COUNT" -lt 45 ] && [ -z "$FOUND" ]; do
+while [ "$COUNT" -lt 60 ] && [ -z "$FOUND" ]; do
     "$BB" mdev -s 2>/dev/null || true
 
     for device in \
         /dev/sr* \
         /dev/sd* \
         /dev/nvme*n* \
+        /dev/nvme*n*p* \
         /dev/mmcblk* \
+        /dev/mmcblk*p* \
         /dev/vd* \
         /dev/hd*
     do
@@ -118,16 +116,13 @@ done
 
 log "Boot media found: $FOUND"
 
-# Verify the compressed operating-system image.
 [ -f "$MEDIA$LIVE_IMAGE" ] \
     || fail "SquashFS image not found: $LIVE_IMAGE"
 
-# Mount the compressed system read-only.
 "$BB" mount -t squashfs -o loop,ro \
     "$MEDIA$LIVE_IMAGE" "$LOWER" \
     || fail "Cannot mount the SquashFS image"
 
-# Create a RAM-backed writable layer.
 "$BB" mount -t tmpfs \
     -o mode=0755,nosuid,nodev,size=65% \
     tmpfs "$RAM" \
@@ -135,7 +130,6 @@ log "Boot media found: $FOUND"
 
 "$BB" mkdir -p "$RAM/upper" "$RAM/work"
 
-# Assemble the final writable root.
 "$BB" mount -t overlay overlay \
     -o "lowerdir=$LOWER,upperdir=$RAM/upper,workdir=$RAM/work" \
     "$NEWROOT" \
@@ -144,8 +138,8 @@ log "Boot media found: $FOUND"
 [ -x "$NEWROOT/sbin/init" ] \
     || fail "The live system does not contain /sbin/init"
 
-# Move early-boot mounts into the new root.
-"$BB" mkdir -p "$NEWROOT/dev" "$NEWROOT/proc" \
+"$BB" mkdir -p \
+    "$NEWROOT/dev" "$NEWROOT/proc" \
     "$NEWROOT/sys" "$NEWROOT/run"
 
 "$BB" mount -o move /run "$NEWROOT/run" \
