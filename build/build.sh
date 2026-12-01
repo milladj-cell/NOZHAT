@@ -224,17 +224,28 @@ done
 echo "==> Configuring live user"
 
 chroot "$ROOTFS" sh -c '
-    adduser -D -G wheel -s /bin/sh lumina 2>/dev/null || true
-    echo "lumina:lumina" | chpasswd
-    echo "root:root" | chpasswd
+    addgroup -S lumina
+    adduser -D -G lumina -s /bin/sh lumina
+
+    addgroup lumina wheel
 
     for group in input video audio plugdev; do
-        addgroup lumina "$group" 2>/dev/null || true
+        if grep -q "^${group}:" /etc/group; then
+            addgroup lumina "$group"
+        fi
     done
+
+    echo "lumina:lumina" | chpasswd
+    echo "root:root" | chpasswd
 '
 
 if [ ! -d "$ROOTFS/home/lumina" ]; then
     echo "ERROR: Live user home directory was not created."
+    exit 1
+fi
+
+if ! grep -q '^lumina:' "$ROOTFS/etc/group"; then
+    echo "ERROR: Primary group lumina was not created."
     exit 1
 fi
 
