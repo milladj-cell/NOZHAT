@@ -1,9 +1,14 @@
-# /etc/fstab — live ISO mounts
-# Overlay tmpfs makes the squashfs root writable in RAM.
 
-tmpfs       /           tmpfs   defaults,size=75%,mode=0755   0 0
-proc        /proc       proc    defaults                      0 0
-sysfs       /sys        sysfs   defaults                      0 0
-devpts      /dev/pts    devpts  gid=5,mode=620                0 0
-tmpfs       /run        tmpfs   defaults,size=10%             0 0
-tmpfs       /tmp        tmpfs   defaults,size=10%             0 0
+# ============================================================================
+# NOZHAT - Filesystem Table
+# ============================================================================
+#
+# The root filesystem is mounted by the custom initramfs:
+#   SquashFS (read-only) + OverlayFS (writable RAM layer)
+#
+# Do NOT mount tmpfs over / here.
+# The initramfs is responsible for /dev, /proc, /sys and /run.
+# ============================================================================
+
+# Temporary files
+tmpfs   /tmp   tmpfs   rw,nosuid,nodev,mode=1777,size=10%   0 0
