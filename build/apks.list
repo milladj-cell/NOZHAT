@@ -46,7 +46,7 @@ efibootmgr
 mtools
 dosfstools
 
-# === Device and session management =========================================
+# === Device and session management ========================================
 udev
 dbus
 elogind
@@ -75,23 +75,21 @@ network-manager-applet
 hyprland
 hyprcursor
 hyprlang
-hyprpaper
-hypridle
+swaybg
 waybar
 wofi
 kitty
 swaylock
 swayidle
 wl-clipboard
-cliphist
 slurp
 grim
 wl-mirror
-xdg-desktop-portal-hyprland
+xdg-desktop-portal
+xdg-desktop-portal-wlr
 xdg-desktop-portal-gtk
 xdg-utils
 polkit-gnome
-ly
 
 # === Lumina Store dependencies =============================================
 jq
@@ -111,7 +109,6 @@ vulkan-tools
 libdrm
 libva
 libva-intel-driver
-libva-mesa-driver
 mesa-va-gallium
 
 # === Audio ==================================================================
@@ -134,22 +131,18 @@ font-noto-arabic
 font-roboto
 font-awesome
 ibus
-ibus-pinyin
+ibus-libpinyin
 fcitx5
 
 # === Themes and icons =======================================================
 papirus-icon-theme
 adwaita-icon-theme
-tela-icon-theme
-bibata-cursor-theme
 gtk+3.0
-gtk-engines
 gtk-update-icon-cache
-gnome-themes-extra
 
 # === Applications ===========================================================
 firefox
-firefox-ublock-origin
+ublock-origin
 thunar
 thunar-volman
 thunar-archive-plugin
@@ -229,5 +222,6 @@ squashfs-tools
 zenity
 
 # NOTE:
+# Ly will be built from source for Alpine/OpenRC.
+# Bibata and Tela themes will be installed from pinned upstream sources.
 # Calamares and py3-qt5 are intentionally not included.
-# A compatible NOZHAT installer will be handled separately.
