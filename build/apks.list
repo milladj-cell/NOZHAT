@@ -1,7 +1,8 @@
 
 # ============================================================================
-# NOZHAT - Alpine Linux 3.24 package manifest
-# Architecture: x86_64
+# NOZHAT - Minimal System Package Manifest
+# Alpine Linux 3.24 / x86_64
+# System base only - user applications are installed through NOZHAT Store
 # ============================================================================
 
 # === Core system ============================================================
@@ -59,12 +60,9 @@ iwd
 wireless-tools
 iptables
 nftables
-openssh
 curl
 wget
-rsync
 ca-certificates
-bind-tools
 avahi
 network-manager-applet
 
@@ -87,8 +85,9 @@ xdg-desktop-portal-wlr
 xdg-desktop-portal-gtk
 xdg-utils
 polkit-gnome
+dunst
 
-# === Lumina Store dependencies =============================================
+# === NOZHAT Store ===========================================================
 jq
 zenity
 flatpak
@@ -98,15 +97,7 @@ mesa-dri-gallium
 mesa-egl
 mesa-gbm
 mesa-gl
-mesa-vulkan-ati
-mesa-vulkan-intel
-mesa-vulkan-layers
-vulkan-loader
-vulkan-tools
 libdrm
-libva
-libva-intel-driver
-mesa-va-gallium
 
 # === Audio ==================================================================
 pipewire
@@ -137,54 +128,16 @@ adwaita-icon-theme
 gtk+3.0
 gtk-update-icon-cache
 
-# === Applications ===========================================================
-firefox
-ublock-origin
+# === File manager and archive support ======================================
 thunar
 thunar-volman
 thunar-archive-plugin
-file-roller
 gvfs
 gvfs-smb
-ranger
-vim
-neovim
-nano
-htop
-btop
-git
-git-doc
-tmux
-man-db
-man-pages
-docs
-
-# === Archive and multimedia ================================================
+xarchiver
 unzip
 zip
 p7zip
-xarchiver
-ffmpeg
-ffmpeg-libs
-gst-plugins-good
-gst-plugins-bad
-gst-plugins-ugly
-gst-libav
-mpv
-vlc
-
-# === Graphics and office ====================================================
-gimp
-inkscape
-imagemagick
-libreoffice
-libreoffice-gtk
-evince
-eog
-
-# === Gaming =================================================================
-mangohud
-gamemode
 
 # === Filesystems and disks ==================================================
 e2fsprogs
@@ -212,13 +165,7 @@ libcap-ng
 libpwquality
 cracklib
 
-# === Installer support ======================================================
+# === Installer and filesystem support ======================================
 python3
 py3-yaml
 squashfs-tools
-zenity
-
-# NOTE:
-# Ly will be built from source for Alpine/OpenRC.
-# Bibata and Tela themes will be installed from pinned upstream sources.
-# Calamares and py3-qt5 are intentionally not included.
