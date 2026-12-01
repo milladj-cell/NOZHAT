@@ -1,4 +1,3 @@
-
 name: Build NOZHAT ISO
 
 on:
@@ -63,7 +62,7 @@ jobs:
             -v "$PWD":/work \
             -w /work \
             -e VERSION="$BUILD_VERSION" \
-            alpine:3.20 \
+            alpine:3.24 \
             sh build/build.sh
 
       - name: Verify artifact exists
