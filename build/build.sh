@@ -368,7 +368,75 @@ if [ ! -s "$INITRAMFS_FILE" ]; then
 fi
 
 # ---------------------------------------------------------------------------
-# 15. Build SquashFS
+# 15. NOZHAT size diagnostics
+# ---------------------------------------------------------------------------
+
+echo
+echo "============================================================"
+echo " NOZHAT SIZE ANALYSIS"
+echo "============================================================"
+
+SIZE_REPORT="$OUTPUT_DIR/nozhat-size-report.txt"
+
+{
+    echo "NOZHAT Size Analysis"
+    echo "Version: $VERSION"
+    echo "Architecture: $ARCH"
+    echo "Alpine: $ALPINE_BRANCH"
+    echo "Kernel: $KERNEL_VER"
+    echo
+    echo "===== ROOTFS TOTAL SIZE ====="
+    du -sh "$ROOTFS"
+    echo
+    echo "===== INSTALLED PACKAGE COUNT ====="
+    chroot "$ROOTFS" apk info | wc -l
+    echo
+    echo "===== INSTALLED PACKAGE SIZES ====="
+    chroot "$ROOTFS" apk info -s
+    echo
+    echo "===== TOP LEVEL DIRECTORY SIZES ====="
+    du -h -d 1 "$ROOTFS" | sort -hr
+    echo
+    echo "===== LARGEST ROOTFS DIRECTORIES ====="
+    du -h -d 2 "$ROOTFS" | sort -hr | head -n 60
+    echo
+    echo "===== LARGEST INDIVIDUAL FILES ====="
+    find "$ROOTFS" -type f -exec du -h {} + 2>/dev/null \
+        | sort -hr \
+        | head -n 60
+    echo
+    echo "===== KERNEL AND INITRAMFS SIZES ====="
+    du -h "$KERNEL_FILE" "$INITRAMFS_FILE"
+    echo
+    echo "===== PACKAGE MANIFEST ====="
+    cat "$APKS_LIST"
+} > "$SIZE_REPORT"
+
+echo "==> Installed package count:"
+chroot "$ROOTFS" apk info | wc -l
+
+echo "==> Root filesystem size:"
+du -sh "$ROOTFS"
+
+echo
+echo "==> Largest root filesystem directories:"
+du -h -d 2 "$ROOTFS" | sort -hr | head -n 30
+
+echo
+echo "==> Largest individual files:"
+find "$ROOTFS" -type f -exec du -h {} + 2>/dev/null \
+    | sort -hr \
+    | head -n 30
+
+echo
+echo "==> Full size report saved:"
+echo "$SIZE_REPORT"
+
+echo "============================================================"
+echo
+
+# ---------------------------------------------------------------------------
+# 16. Build SquashFS
 # ---------------------------------------------------------------------------
 
 echo "==> Building compressed SquashFS image"
@@ -379,8 +447,11 @@ mksquashfs "$ROOTFS" "$SQUASHFS" \
     -noappend \
     -no-progress
 
+echo "==> Compressed SquashFS size:"
+du -h "$SQUASHFS"
+
 # ---------------------------------------------------------------------------
-# 16. Prepare ISO directory
+# 17. Prepare ISO directory
 # ---------------------------------------------------------------------------
 
 echo "==> Preparing ISO filesystem"
@@ -395,7 +466,7 @@ cp "$INITRAMFS_FILE" "$ISO_ROOT/boot/initramfs"
 cp "$SQUASHFS" "$ISO_ROOT/lumina/lumina.squashfs"
 
 # ---------------------------------------------------------------------------
-# 17. BIOS bootloader configuration
+# 18. BIOS bootloader configuration
 # ---------------------------------------------------------------------------
 
 cat > "$ISO_ROOT/boot/syslinux/isolinux.cfg" <<'EOF'
@@ -426,7 +497,7 @@ cp "$ISO_ROOT/boot/syslinux/isolinux.cfg" \
    "$ISO_ROOT/boot/syslinux/syslinux.cfg"
 
 # ---------------------------------------------------------------------------
-# 18. Locate Syslinux boot files
+# 19. Locate Syslinux boot files
 # ---------------------------------------------------------------------------
 
 SYSLINUX_DIR=""
@@ -468,7 +539,7 @@ if [ ! -s "$ISO_ROOT/boot/syslinux/isolinux.bin" ]; then
 fi
 
 # ---------------------------------------------------------------------------
-# 19. Build GRUB EFI executable
+# 20. Build GRUB EFI executable
 # ---------------------------------------------------------------------------
 
 echo "==> Building UEFI bootloader"
@@ -513,7 +584,7 @@ if [ ! -s "$ISO_ROOT/efi/boot/bootx64.efi" ]; then
 fi
 
 # ---------------------------------------------------------------------------
-# 20. Create a FAT EFI System Partition image
+# 21. Create a FAT EFI System Partition image
 # ---------------------------------------------------------------------------
 
 echo "==> Creating EFI System Partition image"
@@ -531,7 +602,7 @@ mcopy -i "$EFI_IMAGE" \
     ::/EFI/BOOT/BOOTX64.EFI
 
 # ---------------------------------------------------------------------------
-# 21. Create hybrid BIOS + UEFI ISO
+# 22. Create hybrid BIOS + UEFI ISO
 # ---------------------------------------------------------------------------
 
 echo "==> Assembling hybrid ISO"
@@ -587,7 +658,7 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-# 22. Verify output and create checksum
+# 23. Verify output and create checksum
 # ---------------------------------------------------------------------------
 
 if [ ! -s "$OUTPUT_DIR/$ISO_NAME" ]; then
@@ -608,6 +679,7 @@ echo " NOZHAT build finished"
 echo " ISO    : $OUTPUT_DIR/$ISO_NAME"
 echo " Size   : $(du -h "$OUTPUT_DIR/$ISO_NAME" | cut -f1)"
 echo " SHA256 : $OUTPUT_DIR/$ISO_NAME.sha256"
+echo " REPORT : $SIZE_REPORT"
 echo "============================================================"
 echo
 echo "IMPORTANT: A successful build does not prove that the ISO"
