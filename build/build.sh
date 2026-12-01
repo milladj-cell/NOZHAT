@@ -3,6 +3,7 @@
 # ============================================================================
 # NOZHAT - Alpine Linux ISO builder
 # Builds a BIOS + UEFI hybrid ISO with a custom Live Boot initramfs.
+# Base: Alpine Linux 3.24
 # ============================================================================
 
 set -eu
@@ -16,6 +17,7 @@ WORK_DIR="$HERE/work"
 
 VERSION="${VERSION:-$(cat "$ROOT/VERSION" 2>/dev/null || echo "1.0.0")}"
 ARCH="${ARCH:-x86_64}"
+ALPINE_BRANCH="${ALPINE_BRANCH:-3.24}"
 ISO_NAME="nozhat-${VERSION}-${ARCH}.iso"
 
 ROOTFS="$WORK_DIR/rootfs"
@@ -25,8 +27,9 @@ SQUASHFS="$WORK_DIR/nozhat.squashfs"
 echo
 echo "============================================================"
 echo " NOZHAT ISO Builder"
-echo " Version : $VERSION"
-echo " Arch    : $ARCH"
+echo " Version       : $VERSION"
+echo " Architecture  : $ARCH"
+echo " Alpine branch : v$ALPINE_BRANCH"
 echo "============================================================"
 echo
 
@@ -44,6 +47,21 @@ if [ "$ARCH" != "x86_64" ]; then
     exit 1
 fi
 
+if [ "$ALPINE_BRANCH" != "3.24" ]; then
+    echo "ERROR: This build is configured for Alpine 3.24."
+    exit 1
+fi
+
+if [ ! -f "$APKS_LIST" ]; then
+    echo "ERROR: Package list not found: $APKS_LIST"
+    exit 1
+fi
+
+if [ ! -d "$OVERLAY" ]; then
+    echo "ERROR: Overlay directory not found: $OVERLAY"
+    exit 1
+fi
+
 # ---------------------------------------------------------------------------
 # 2. Install build dependencies
 # ---------------------------------------------------------------------------
@@ -51,6 +69,7 @@ fi
 echo "==> Installing build dependencies"
 
 apk update
+
 apk add --no-cache \
     alpine-sdk \
     apk-tools \
@@ -63,7 +82,6 @@ apk add --no-cache \
     squashfs-tools \
     mkinitfs \
     busybox-extras \
-    linux-firmware \
     cpio \
     findutils \
     ca-certificates \
@@ -93,9 +111,9 @@ mkdir -p "$ROOTFS/etc/apk/keys"
 
 cp /etc/apk/keys/* "$ROOTFS/etc/apk/keys/" 2>/dev/null || true
 
-cat > "$ROOTFS/etc/apk/repositories" <<'EOF'
-https://dl-cdn.alpinelinux.org/alpine/v3.20/main
-https://dl-cdn.alpinelinux.org/alpine/v3.20/community
+cat > "$ROOTFS/etc/apk/repositories" <<EOF
+https://dl-cdn.alpinelinux.org/alpine/v${ALPINE_BRANCH}/main
+https://dl-cdn.alpinelinux.org/alpine/v${ALPINE_BRANCH}/community
 EOF
 
 apk --root "$ROOTFS" --initdb --no-cache add \
@@ -127,59 +145,15 @@ done < "$APKS_LIST"
 # Kernel and firmware are mandatory.
 PKGS="linux-lts linux-firmware $PKGS"
 
-MISSING_LOG="$WORK_DIR/missing-packages.log"
-: > "$MISSING_LOG"
-
-ATTEMPTS=0
-MAX_ATTEMPTS=10
-INSTALL_OK=0
-
 echo "==> Installing requested packages"
+echo "==> Alpine repository branch: v${ALPINE_BRANCH}"
 
-while [ "$ATTEMPTS" -lt "$MAX_ATTEMPTS" ]; do
-    ATTEMPTS=$((ATTEMPTS + 1))
-
-    if apk --root "$ROOTFS" --no-cache add $PKGS; then
-        INSTALL_OK=1
-        break
-    else
-        INSTALL_OUTPUT="$WORK_DIR/apk-error.log"
-        apk --root "$ROOTFS" --no-cache add $PKGS > "$INSTALL_OUTPUT" 2>&1 || true
-    fi
-
-    NEW_MISSING="$(
-        grep -oE '[a-zA-Z0-9_.+-]+ \(no such package\)' \
-            "$INSTALL_OUTPUT" 2>/dev/null |
-        sed 's/ (no such package)//' |
-        sort -u
-    )"
-
-    if [ -z "$NEW_MISSING" ]; then
-        echo "ERROR: Package installation failed."
-        cat "$INSTALL_OUTPUT"
-        exit 1
-    fi
-
-    echo "WARNING: These packages are unavailable in the configured Alpine repositories:"
-
-    for missing in $NEW_MISSING; do
-        echo "  - $missing"
-        echo "$missing" >> "$MISSING_LOG"
-
-        PKGS="$(echo " $PKGS " | sed "s/ $missing / /g")"
-    done
-done
-
-if [ "$INSTALL_OK" -ne 1 ]; then
-    echo "ERROR: Package installation did not complete successfully."
+if ! apk --root "$ROOTFS" --no-cache add $PKGS; then
+    echo
+    echo "ERROR: One or more required packages could not be installed."
+    echo "The build is stopping instead of silently omitting packages."
+    echo "Check build/apks.list against Alpine v${ALPINE_BRANCH} repositories."
     exit 1
-fi
-
-if [ -s "$MISSING_LOG" ]; then
-    echo
-    echo "WARNING: Some optional packages were skipped:"
-    sort -u "$MISSING_LOG"
-    echo
 fi
 
 # ---------------------------------------------------------------------------
@@ -274,7 +248,6 @@ chmod 0755 "$INIT_SCRIPT"
 
 mkdir -p "$ROOTFS/etc/mkinitfs/features.d"
 
-# Extra kernel modules required by NOZHAT Live Boot.
 cat > "$ROOTFS/etc/mkinitfs/features.d/nozhat.modules" <<'EOF'
 kernel/fs/isofs
 kernel/fs/squashfs
