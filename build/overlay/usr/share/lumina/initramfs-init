@@ -1,145 +1,167 @@
-#!/bin/sh
-# NOZHAT / LuminaOS live ISO initramfs entry point.
-# Mounts the ISO, loads the SquashFS root, adds a RAM-backed writable layer,
-# then hands control to the real OpenRC init process.
 
-PATH=/sbin:/bin:/usr/sbin:/usr/bin
+#!/bin/sh
+# ============================================================================
+# NOZHAT Live Boot - Alpine Linux initramfs
+# Finds the bootable ISO, mounts the SquashFS system and creates a writable
+# OverlayFS root in RAM.
+# ============================================================================
+
+PATH=/bin:/sbin:/usr/bin:/usr/sbin
 export PATH
 
+BB=/bin/busybox
 LIVE_IMAGE=/lumina/lumina.squashfs
-BOOT_MEDIA=/run/live/media
-SQUASHFS_ROOT=/run/live/squashfs
-LIVE_RAM=/run/live/ram
-NEW_ROOT=/newroot
+MEDIA=/run/live/media
+LOWER=/run/live/lower
+RAM=/run/live/ram
+NEWROOT=/newroot
 
-say() {
-    echo "[NOZHAT] $*"
+log() {
+    echo "[NOZHAT] $*" > /dev/console 2>/dev/null || true
     echo "[NOZHAT] $*" > /dev/kmsg 2>/dev/null || true
 }
 
-emergency() {
-    say "FATAL: $*"
-    echo "NOZHAT could not start the live system." > /dev/console 2>/dev/null || true
-    echo "$*" > /dev/console 2>/dev/null || true
-    echo "An emergency shell is available. Type 'reboot -f' to restart." > /dev/console 2>/dev/null || true
-    exec sh
+fail() {
+    log "BOOT ERROR: $*"
+    log "Emergency shell started. Type reboot to restart."
+    exec "$BB" sh
 }
 
-# Read the optional image path without eval or sourcing kernel arguments.
-for arg in $(cat /proc/cmdline 2>/dev/null); do
+# Allow the kernel command line to override the SquashFS path.
+for arg in $("$BB" cat /proc/cmdline 2>/dev/null); do
     case "$arg" in
-        lumina.live=*)
-            candidate=${arg#lumina.live=}
-            case "$candidate" in
-                /*) LIVE_IMAGE=$candidate ;;
-            esac
+        lumina.live=/*)
+            LIVE_IMAGE=${arg#lumina.live=}
             ;;
     esac
 done
 
-# Prepare the minimal early-userspace environment.
-mkdir -p /proc /sys /dev /dev/pts /dev/shm /run /run/live \
-    "$BOOT_MEDIA" "$SQUASHFS_ROOT" "$LIVE_RAM" "$NEW_ROOT"
+# Prepare early userspace.
+"$BB" mkdir -p /proc /sys /dev /dev/pts /dev/shm
+"$BB" mkdir -p "$MEDIA" "$LOWER" "$RAM" "$NEWROOT"
 
-mount -t proc -o nosuid,noexec,nodev proc /proc 2>/dev/null || true
-mount -t sysfs -o nosuid,noexec,nodev sysfs /sys 2>/dev/null || true
+"$BB" mount -t proc -o nosuid,noexec,nodev proc /proc \
+    || fail "Cannot mount /proc"
 
-if ! mount -t devtmpfs -o mode=0755,nosuid devtmpfs /dev 2>/dev/null; then
-    mount -t tmpfs -o mode=0755,nosuid tmpfs /dev || emergency "Cannot mount /dev"
-fi
+"$BB" mount -t sysfs -o nosuid,noexec,nodev sysfs /sys \
+    || fail "Cannot mount /sys"
 
-mkdir -p /dev/pts /dev/shm
-mount -t devpts -o gid=5,mode=0620,nosuid,noexec devpts /dev/pts 2>/dev/null || true
-mount -t tmpfs -o mode=1777,nosuid,nodev shm /dev/shm 2>/dev/null || true
+"$BB" mount -t devtmpfs -o mode=0755,nosuid devtmpfs /dev 2>/dev/null \
+    || "$BB" mount -t tmpfs -o mode=0755,nosuid tmpfs /dev \
+    || fail "Cannot mount /dev"
 
-# Keep all live-media mounts under /run. The whole /run mount is moved into
-# the new root before switch_root, so OverlayFS backing paths remain mounted.
-mount -t tmpfs -o mode=0755,nosuid,nodev tmpfs /run || emergency "Cannot mount temporary /run"
+"$BB" mkdir -p /dev/pts /dev/shm
 
-mkdir -p /run/live "$BOOT_MEDIA" "$SQUASHFS_ROOT" "$LIVE_RAM" \
-    "$LIVE_RAM/upper" "$LIVE_RAM/work"
+"$BB" mount -t devpts -o gid=5,mode=0620,nosuid,noexec \
+    devpts /dev/pts 2>/dev/null || true
 
-# Make device nodes appear and allow mdev to handle devices discovered later.
-if [ -w /proc/sys/kernel/hotplug ]; then
-    echo /sbin/mdev > /proc/sys/kernel/hotplug 2>/dev/null || true
-fi
+"$BB" mount -t tmpfs -o mode=1777,nosuid,nodev \
+    shm /dev/shm 2>/dev/null || true
 
-mdev -s 2>/dev/null || true
+# Keep all live-media mounts below /run so they survive switch_root.
+"$BB" mount -t tmpfs -o mode=0755,nosuid,nodev \
+    tmpfs /run || fail "Cannot mount /run"
 
-# Load storage, optical-media, loop, and filesystem drivers.
+"$BB" mkdir -p "$MEDIA" "$LOWER" "$RAM" "$NEWROOT"
+
+# Populate device nodes.
+"$BB" mdev -s 2>/dev/null || true
+
+# Load drivers needed to discover USB, SATA, NVMe and optical media.
 for module in \
     loop overlay squashfs isofs \
-    usbcore xhci_pci xhci_hcd ehci_pci ehci_hcd uhci_hcd ohci_pci ohci_hcd \
-    usb_storage uas sd_mod sr_mod cdrom \
-    ahci ata_piix nvme mmc_block virtio_pci virtio_blk; do
-    modprobe "$module" >/dev/null 2>&1 || true
+    usbcore xhci_pci xhci_hcd ehci_pci ehci_hcd \
+    uhci_hcd ohci_pci ohci_hcd usb_storage uas \
+    sd_mod sr_mod cdrom \
+    ahci ata_piix nvme mmc_block \
+    virtio_pci virtio_blk
+do
+    /sbin/modprobe "$module" 2>/dev/null || true
 done
 
-# Search whole disks and partitions for the ISO9660 volume.
-FOUND_MEDIA=
-tries=0
+# Wait for the ISO filesystem to become available.
+FOUND=
+COUNT=0
 
-while [ "$tries" -lt 45 ] && [ -z "$FOUND_MEDIA" ]; do
-    mdev -s 2>/dev/null || true
+log "Searching for NOZHAT installation media..."
 
-    for device in /dev/sr* /dev/sd* /dev/nvme*n* /dev/mmcblk* /dev/vd* /dev/hd*; do
+while [ "$COUNT" -lt 45 ] && [ -z "$FOUND" ]; do
+    "$BB" mdev -s 2>/dev/null || true
+
+    for device in \
+        /dev/sr* \
+        /dev/sd* \
+        /dev/nvme*n* \
+        /dev/mmcblk* \
+        /dev/vd* \
+        /dev/hd*
+    do
         [ -b "$device" ] || continue
 
-        if mount -t iso9660 -o ro "$device" "$BOOT_MEDIA" 2>/dev/null; then
-            if [ -f "$BOOT_MEDIA$LIVE_IMAGE" ]; then
-                FOUND_MEDIA=$device
+        if "$BB" mount -t iso9660 -o ro "$device" "$MEDIA" 2>/dev/null; then
+            if [ -f "$MEDIA$LIVE_IMAGE" ]; then
+                FOUND="$device"
                 break
             fi
 
-            umount "$BOOT_MEDIA" 2>/dev/null || true
+            "$BB" umount "$MEDIA" 2>/dev/null || true
         fi
     done
 
-    [ -n "$FOUND_MEDIA" ] && break
-    tries=$((tries + 1))
-    sleep 1
+    [ -n "$FOUND" ] && break
+
+    COUNT=$((COUNT + 1))
+    "$BB" sleep 1
 done
 
-[ -n "$FOUND_MEDIA" ] || emergency "Could not find the NOZHAT ISO or $LIVE_IMAGE"
+[ -n "$FOUND" ] || fail "NOZHAT ISO media was not found"
 
-say "Boot media found on $FOUND_MEDIA"
+log "Boot media found: $FOUND"
 
-# Mount the compressed root read-only through a loop device.
-[ -f "$BOOT_MEDIA$LIVE_IMAGE" ] || emergency "SquashFS image is missing: $LIVE_IMAGE"
+# Verify the compressed operating-system image.
+[ -f "$MEDIA$LIVE_IMAGE" ] \
+    || fail "SquashFS image not found: $LIVE_IMAGE"
 
-mount -t squashfs -o loop,ro "$BOOT_MEDIA$LIVE_IMAGE" "$SQUASHFS_ROOT" \
-    || emergency "Could not mount the SquashFS root image"
+# Mount the compressed system read-only.
+"$BB" mount -t squashfs -o loop,ro \
+    "$MEDIA$LIVE_IMAGE" "$LOWER" \
+    || fail "Cannot mount the SquashFS image"
 
-# OverlayFS requires upperdir and workdir on the same writable filesystem.
-mount -t tmpfs -o size=65%,mode=0755,nosuid,nodev tmpfs "$LIVE_RAM" \
-    || emergency "Could not create the writable RAM layer"
+# Create a RAM-backed writable layer.
+"$BB" mount -t tmpfs \
+    -o mode=0755,nosuid,nodev,size=65% \
+    tmpfs "$RAM" \
+    || fail "Cannot create writable RAM layer"
 
-mkdir -p "$LIVE_RAM/upper" "$LIVE_RAM/work"
+"$BB" mkdir -p "$RAM/upper" "$RAM/work"
 
-mount -t overlay overlay \
-    -o "lowerdir=$SQUASHFS_ROOT,upperdir=$LIVE_RAM/upper,workdir=$LIVE_RAM/work" \
-    "$NEW_ROOT" || emergency "Could not create the writable root overlay"
+# Assemble the final writable root.
+"$BB" mount -t overlay overlay \
+    -o "lowerdir=$LOWER,upperdir=$RAM/upper,workdir=$RAM/work" \
+    "$NEWROOT" \
+    || fail "Cannot mount the OverlayFS root"
 
-[ -x "$NEW_ROOT/sbin/init" ] || emergency "The SquashFS image has no executable /sbin/init"
+[ -x "$NEWROOT/sbin/init" ] \
+    || fail "The live system does not contain /sbin/init"
 
-# Move all early-boot mounts into the new root.
-# Moving /run as one mount preserves the ISO, SquashFS and RAM layer mounts.
-mkdir -p "$NEW_ROOT/dev" "$NEW_ROOT/proc" "$NEW_ROOT/sys" "$NEW_ROOT/run"
+# Move early-boot mounts into the new root.
+"$BB" mkdir -p "$NEWROOT/dev" "$NEWROOT/proc" \
+    "$NEWROOT/sys" "$NEWROOT/run"
 
-mount -o move /run "$NEW_ROOT/run" \
-    || emergency "Could not move /run into the live root"
+"$BB" mount -o move /run "$NEWROOT/run" \
+    || fail "Cannot move /run"
 
-mount -o move /dev "$NEW_ROOT/dev" \
-    || emergency "Could not move /dev into the live root"
+"$BB" mount -o move /dev "$NEWROOT/dev" \
+    || fail "Cannot move /dev"
 
-mount -o move /proc "$NEW_ROOT/proc" \
-    || emergency "Could not move /proc into the live root"
+"$BB" mount -o move /proc "$NEWROOT/proc" \
+    || fail "Cannot move /proc"
 
-mount -o move /sys "$NEW_ROOT/sys" \
-    || emergency "Could not move /sys into the live root"
+"$BB" mount -o move /sys "$NEWROOT/sys" \
+    || fail "Cannot move /sys"
 
-say "Starting NOZHAT live system"
+log "Starting NOZHAT..."
 
-exec switch_root "$NEW_ROOT" /sbin/init
+exec "$BB" switch_root "$NEWROOT" /sbin/init
 
-emergency "switch_root returned unexpectedly"
+fail "switch_root failed"
