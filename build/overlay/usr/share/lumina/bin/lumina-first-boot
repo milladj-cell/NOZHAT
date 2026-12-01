@@ -1,48 +1,80 @@
+
 #!/bin/sh
 # ============================================================================
-#  LuminaOS — first-boot script
-#  Runs once on the first boot after install (via OpenRC service).
+# NOZHAT / LuminaOS — First Boot Setup
+# Runs once on the first boot.
 # ============================================================================
 set -eu
 
-LOG=/var/log/lumina-first-boot.log
-echo "=== LuminaOS first-boot $(date) ===" >> "$LOG"
+LOG="/var/log/lumina-first-boot.log"
+STATE_DIR="/var/lib/lumina"
+DONE_FILE="$STATE_DIR/first-boot.done"
 
-# 1. Set up zram swap (50% of RAM, lz4) — gives low-RAM machines breathing room
-TOTAL_RAM=$(free -m | awk '/^Mem:/ {print $2}')
+# Create required directories BEFORE writing files.
+mkdir -p "$STATE_DIR" /var/log
+
+# Do not repeat completed setup.
+if [ -f "$DONE_FILE" ]; then
+    exit 0
+fi
+
+echo "=== First boot started: $(date) ===" >> "$LOG"
+
+# 1. Configure zram swap (50% of detected RAM).
+TOTAL_RAM="$(free -m | awk '/^Mem:/ {print $2; exit}')"
+TOTAL_RAM="${TOTAL_RAM:-0}"
 ZRAM_SIZE=$((TOTAL_RAM / 2))
-if [ "$ZRAM_SIZE" -gt 0 ] && ! swapon --show | grep -q zram; then
-    modprobe zram 2>/dev/null || true
-    echo lz4 > /sys/block/zram0/comp_algorithm 2>/dev/null || true
-    echo "${ZRAM_SIZE}M" > /sys/block/zram0/disksize 2>/dev/null || true
-    mkswap /dev/zram0 2>/dev/null || true
-    swapon -p 100 /dev/zram0 2>/dev/null || true
-    echo "[+] zram swap enabled (${ZRAM_SIZE}M)" >> "$LOG"
+
+if [ "$ZRAM_SIZE" -gt 0 ] && ! swapon --show 2>/dev/null | grep -q zram; then
+    if modprobe zram 2>/dev/null; then
+        if [ -e /sys/block/zram0/disksize ]; then
+            echo lz4 > /sys/block/zram0/comp_algorithm 2>/dev/null || true
+            echo "${ZRAM_SIZE}M" > /sys/block/zram0/disksize 2>/dev/null || true
+
+            if mkswap /dev/zram0 >/dev/null 2>&1; then
+                if swapon -p 100 /dev/zram0 2>/dev/null; then
+                    echo "[+] zram enabled: ${ZRAM_SIZE}M" >> "$LOG"
+                fi
+            fi
+        fi
+    fi
 fi
 
-# 2. Detect GPU and recommend driver
-if lspci -nnk | grep -q -i 'nvidia'; then
-    echo "[i] Nvidia GPU detected — user can install nvidia-driver from Lumina Store" >> "$LOG"
+# 2. Detect NVIDIA hardware.
+if command -v lspci >/dev/null 2>&1; then
+    if lspci -nnk 2>/dev/null | grep -qi nvidia; then
+        echo "[i] NVIDIA GPU detected." >> "$LOG"
+    fi
 fi
 
-# 3. Set up Flatpak + Flathub if flatpak is installed
+# 3. Add Flathub only when Flatpak is installed.
 if command -v flatpak >/dev/null 2>&1; then
-    flatpak remote-add --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo 2>/dev/null || true
-    echo "[+] Flathub remote added" >> "$LOG"
+    if flatpak remote-add --if-not-exists flathub \
+        https://flathub.org/repo/flathub.flatpakrepo \
+        >/dev/null 2>&1; then
+        echo "[+] Flathub remote configured." >> "$LOG"
+    else
+        echo "[!] Could not configure Flathub." >> "$LOG"
+    fi
 fi
 
-# 4. Enable NetworkManager autoconnect for all connections
-nmcli -t -f UUID connection show 2>/dev/null | while read -r uuid; do
-    nmcli connection modify "$uuid" connection.autoconnect yes 2>/dev/null || true
-done
+# 4. Enable NetworkManager autoconnect.
+if command -v nmcli >/dev/null 2>&1; then
+    nmcli -t -f UUID connection show 2>/dev/null |
+    while IFS= read -r uuid; do
+        [ -n "$uuid" ] || continue
+        nmcli connection modify "$uuid" \
+            connection.autoconnect yes 2>/dev/null || true
+    done
+fi
 
-# 5. Mark the run-once service as complete so it doesn't run again
-touch /var/lib/lumina/first-boot.done
-mkdir -p /var/lib/lumina
+# 5. Mark setup as complete.
+touch "$DONE_FILE"
+echo "=== First boot completed: $(date) ===" >> "$LOG"
 
-echo "=== first-boot complete ===" >> "$LOG"
-
-# 6. Disable ourselves for next boot
-rc-update del lumina-first-boot default 2>/dev/null || true
+# 6. Disable the first-boot service.
+if command -v rc-update >/dev/null 2>&1; then
+    rc-update del lumina-first-boot default 2>/dev/null || true
+fi
 
 exit 0
