@@ -1,9 +1,9 @@
-# LuminaOS Dockerfile — local build environment
-# Use this if you want to build the ISO without installing Alpine.
 
-FROM alpine:3.20
+# NOZHAT Docker build environment
+# Use the same Alpine release as the target system.
 
-# Build deps
+FROM alpine:3.24
+
 RUN apk update && apk add --no-cache \
       alpine-sdk \
       apk-tools \
@@ -28,5 +28,4 @@ RUN apk update && apk add --no-cache \
 
 WORKDIR /work
 
-# Default: run the build script
 CMD ["sh", "build/build.sh"]
