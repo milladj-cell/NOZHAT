@@ -225,6 +225,7 @@ cracklib
 # === Installer support ======================================================
 python3
 py3-yaml
+squashfs-tools
 zenity
 
 # NOTE:
