@@ -1,0 +1,145 @@
+#!/bin/sh
+# NOZHAT / LuminaOS live ISO initramfs entry point.
+# Mounts the ISO, loads the SquashFS root, adds a RAM-backed writable layer,
+# then hands control to the real OpenRC init process.
+
+PATH=/sbin:/bin:/usr/sbin:/usr/bin
+export PATH
+
+LIVE_IMAGE=/lumina/lumina.squashfs
+BOOT_MEDIA=/run/live/media
+SQUASHFS_ROOT=/run/live/squashfs
+LIVE_RAM=/run/live/ram
+NEW_ROOT=/newroot
+
+say() {
+    echo "[NOZHAT] $*"
+    echo "[NOZHAT] $*" > /dev/kmsg 2>/dev/null || true
+}
+
+emergency() {
+    say "FATAL: $*"
+    echo "NOZHAT could not start the live system." > /dev/console 2>/dev/null || true
+    echo "$*" > /dev/console 2>/dev/null || true
+    echo "An emergency shell is available. Type 'reboot -f' to restart." > /dev/console 2>/dev/null || true
+    exec sh
+}
+
+# Read the optional image path without eval or sourcing kernel arguments.
+for arg in $(cat /proc/cmdline 2>/dev/null); do
+    case "$arg" in
+        lumina.live=*)
+            candidate=${arg#lumina.live=}
+            case "$candidate" in
+                /*) LIVE_IMAGE=$candidate ;;
+            esac
+            ;;
+    esac
+done
+
+# Prepare the minimal early-userspace environment.
+mkdir -p /proc /sys /dev /dev/pts /dev/shm /run /run/live \
+    "$BOOT_MEDIA" "$SQUASHFS_ROOT" "$LIVE_RAM" "$NEW_ROOT"
+
+mount -t proc -o nosuid,noexec,nodev proc /proc 2>/dev/null || true
+mount -t sysfs -o nosuid,noexec,nodev sysfs /sys 2>/dev/null || true
+
+if ! mount -t devtmpfs -o mode=0755,nosuid devtmpfs /dev 2>/dev/null; then
+    mount -t tmpfs -o mode=0755,nosuid tmpfs /dev || emergency "Cannot mount /dev"
+fi
+
+mkdir -p /dev/pts /dev/shm
+mount -t devpts -o gid=5,mode=0620,nosuid,noexec devpts /dev/pts 2>/dev/null || true
+mount -t tmpfs -o mode=1777,nosuid,nodev shm /dev/shm 2>/dev/null || true
+
+# Keep all live-media mounts under /run. The whole /run mount is moved into
+# the new root before switch_root, so OverlayFS backing paths remain mounted.
+mount -t tmpfs -o mode=0755,nosuid,nodev tmpfs /run || emergency "Cannot mount temporary /run"
+
+mkdir -p /run/live "$BOOT_MEDIA" "$SQUASHFS_ROOT" "$LIVE_RAM" \
+    "$LIVE_RAM/upper" "$LIVE_RAM/work"
+
+# Make device nodes appear and allow mdev to handle devices discovered later.
+if [ -w /proc/sys/kernel/hotplug ]; then
+    echo /sbin/mdev > /proc/sys/kernel/hotplug 2>/dev/null || true
+fi
+
+mdev -s 2>/dev/null || true
+
+# Load storage, optical-media, loop, and filesystem drivers.
+for module in \
+    loop overlay squashfs isofs \
+    usbcore xhci_pci xhci_hcd ehci_pci ehci_hcd uhci_hcd ohci_pci ohci_hcd \
+    usb_storage uas sd_mod sr_mod cdrom \
+    ahci ata_piix nvme mmc_block virtio_pci virtio_blk; do
+    modprobe "$module" >/dev/null 2>&1 || true
+done
+
+# Search whole disks and partitions for the ISO9660 volume.
+FOUND_MEDIA=
+tries=0
+
+while [ "$tries" -lt 45 ] && [ -z "$FOUND_MEDIA" ]; do
+    mdev -s 2>/dev/null || true
+
+    for device in /dev/sr* /dev/sd* /dev/nvme*n* /dev/mmcblk* /dev/vd* /dev/hd*; do
+        [ -b "$device" ] || continue
+
+        if mount -t iso9660 -o ro "$device" "$BOOT_MEDIA" 2>/dev/null; then
+            if [ -f "$BOOT_MEDIA$LIVE_IMAGE" ]; then
+                FOUND_MEDIA=$device
+                break
+            fi
+
+            umount "$BOOT_MEDIA" 2>/dev/null || true
+        fi
+    done
+
+    [ -n "$FOUND_MEDIA" ] && break
+    tries=$((tries + 1))
+    sleep 1
+done
+
+[ -n "$FOUND_MEDIA" ] || emergency "Could not find the NOZHAT ISO or $LIVE_IMAGE"
+
+say "Boot media found on $FOUND_MEDIA"
+
+# Mount the compressed root read-only through a loop device.
+[ -f "$BOOT_MEDIA$LIVE_IMAGE" ] || emergency "SquashFS image is missing: $LIVE_IMAGE"
+
+mount -t squashfs -o loop,ro "$BOOT_MEDIA$LIVE_IMAGE" "$SQUASHFS_ROOT" \
+    || emergency "Could not mount the SquashFS root image"
+
+# OverlayFS requires upperdir and workdir on the same writable filesystem.
+mount -t tmpfs -o size=65%,mode=0755,nosuid,nodev tmpfs "$LIVE_RAM" \
+    || emergency "Could not create the writable RAM layer"
+
+mkdir -p "$LIVE_RAM/upper" "$LIVE_RAM/work"
+
+mount -t overlay overlay \
+    -o "lowerdir=$SQUASHFS_ROOT,upperdir=$LIVE_RAM/upper,workdir=$LIVE_RAM/work" \
+    "$NEW_ROOT" || emergency "Could not create the writable root overlay"
+
+[ -x "$NEW_ROOT/sbin/init" ] || emergency "The SquashFS image has no executable /sbin/init"
+
+# Move all early-boot mounts into the new root.
+# Moving /run as one mount preserves the ISO, SquashFS and RAM layer mounts.
+mkdir -p "$NEW_ROOT/dev" "$NEW_ROOT/proc" "$NEW_ROOT/sys" "$NEW_ROOT/run"
+
+mount -o move /run "$NEW_ROOT/run" \
+    || emergency "Could not move /run into the live root"
+
+mount -o move /dev "$NEW_ROOT/dev" \
+    || emergency "Could not move /dev into the live root"
+
+mount -o move /proc "$NEW_ROOT/proc" \
+    || emergency "Could not move /proc into the live root"
+
+mount -o move /sys "$NEW_ROOT/sys" \
+    || emergency "Could not move /sys into the live root"
+
+say "Starting NOZHAT live system"
+
+exec switch_root "$NEW_ROOT" /sbin/init
+
+emergency "switch_root returned unexpectedly"
