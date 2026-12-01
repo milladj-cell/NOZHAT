@@ -39,9 +39,6 @@ linux-firmware
 mkinitfs
 
 # === Boot and installation tools ===========================================
-syslinux
-grub
-grub-efi
 efibootmgr
 mtools
 dosfstools
