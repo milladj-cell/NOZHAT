@@ -1,12 +1,12 @@
+
 [Desktop Entry]
 Type=Application
-Name=Lumina Store
-GenericName=App Store
-Comment=Install apps from apk and Flathub
-Comment[ar]=تثبيت التطبيقات من apk و Flathub
+Name=NOZHAT Store
+GenericName=Software Center
+Comment=Install and manage applications
 Exec=/usr/share/lumina/bin/lumina-store
 Icon=lumina-store
 Categories=System;PackageManager;
-Keywords=app;install;store;package;
+Keywords=NOZHAT;apps;install;store;packages;
 Terminal=false
 StartupNotify=true
