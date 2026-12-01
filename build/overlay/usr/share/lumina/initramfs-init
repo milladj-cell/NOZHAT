@@ -1,9 +1,9 @@
 
 #!/bin/sh
-# ============================================================================
-# NOZHAT Live Boot - Alpine Linux initramfs
-# Locate the ISO, mount its SquashFS image and create a writable OverlayFS.
-# ============================================================================
+# NOZHAT Live Boot - diagnostic and resilient Alpine initramfs entry point.
+# Keeps the existing live-image contract:
+#   /lumina/lumina.squashfs
+#   lumina.live=/path/to/image
 
 PATH=/bin:/sbin:/usr/bin:/usr/sbin
 export PATH
@@ -14,30 +14,45 @@ MEDIA=/run/live/media
 LOWER=/run/live/lower
 RAM=/run/live/ram
 NEWROOT=/newroot
+DEBUG=0
+FOUND=
+COUNT=0
+LAST_MOUNT_ERROR=""
 
 log() {
+    echo "[NOZHAT] $*"
     echo "[NOZHAT] $*" > /dev/console 2>/dev/null || true
     echo "[NOZHAT] $*" > /dev/kmsg 2>/dev/null || true
 }
 
+show_diagnostics() {
+    log "----- boot diagnostics: $1 -----"
+    log "Kernel command line:"
+    "$BB" cat /proc/cmdline 2>/dev/null || true
+    log "Detected block devices:"
+    "$BB" ls -l /dev/sr* /dev/hd* /dev/sd* /dev/vd* /dev/nvme* /dev/mmcblk* 2>&1 || true
+    log "Loaded modules:"
+    "$BB" cat /proc/modules 2>/dev/null || true
+    log "Current mounts:"
+    "$BB" cat /proc/mounts 2>/dev/null || true
+
+    if [ -n "$LAST_MOUNT_ERROR" ]; then
+        log "Last mount error: $LAST_MOUNT_ERROR"
+    fi
+
+    log "----- end diagnostics -----"
+}
+
 fail() {
     log "BOOT ERROR: $*"
-    log "Emergency shell started. Type reboot to restart."
+    show_diagnostics "$*"
+    log "Emergency shell started. Type 'reboot' to restart."
     exec "$BB" sh
 }
 
-for arg in $("$BB" cat /proc/cmdline 2>/dev/null); do
-    case "$arg" in
-        lumina.live=/*)
-            LIVE_IMAGE=${arg#lumina.live=}
-            ;;
-    esac
-done
-
-# Prepare mount points before mounting anything.
-"$BB" mkdir -p \
-    /proc /sys /dev /dev/pts /dev/shm /run \
-    "$MEDIA" "$LOWER" "$RAM" "$NEWROOT"
+# Mount pseudo-filesystems before reading /proc/cmdline.
+"$BB" mkdir -p /proc /sys /dev /dev/pts /dev/shm /run "$NEWROOT" \
+    || fail "Cannot create initial mount points"
 
 "$BB" mount -t proc -o nosuid,noexec,nodev proc /proc \
     || fail "Cannot mount /proc"
@@ -51,59 +66,77 @@ done
 
 "$BB" mkdir -p /dev/pts /dev/shm
 
-"$BB" mount -t devpts -o gid=5,mode=0620,nosuid,noexec \
-    devpts /dev/pts 2>/dev/null || true
+"$BB" mount -t devpts -o gid=5,mode=0620,nosuid,noexec devpts /dev/pts 2>/dev/null || true
 
-"$BB" mount -t tmpfs -o mode=1777,nosuid,nodev \
-    shm /dev/shm 2>/dev/null || true
+"$BB" mount -t tmpfs -o mode=1777,nosuid,nodev shm /dev/shm 2>/dev/null || true
 
-"$BB" mount -t tmpfs -o mode=0755,nosuid,nodev \
-    tmpfs /run || fail "Cannot mount /run"
+# Parse live-image parameter after /proc is mounted.
+for arg in $("$BB" cat /proc/cmdline 2>/dev/null); do
+    case "$arg" in
+        lumina.live=/*)
+            LIVE_IMAGE=${arg#lumina.live=}
+            ;;
+        nozhat.debug=1)
+            DEBUG=1
+            ;;
+    esac
+done
 
-"$BB" mkdir -p "$MEDIA" "$LOWER" "$RAM" "$NEWROOT"
+case "$LIVE_IMAGE" in
+    /*) ;;
+    *) fail "Invalid live-image path: $LIVE_IMAGE" ;;
+esac
+
+"$BB" mount -t tmpfs -o mode=0755,nosuid,nodev tmpfs /run \
+    || fail "Cannot mount /run"
+
+"$BB" mkdir -p "$MEDIA" "$LOWER" "$RAM" "$NEWROOT" \
+    || fail "Cannot create live-boot directories"
+
+# Populate /dev and load storage/filesystem drivers.
+# ide_cd is important for IDE CD-ROM devices used by QEMU.
+"$BB" mdev -s 2>/dev/null || true
+
+for module in \
+    loop overlay squashfs isofs \
+    scsi_mod sr_mod cdrom ide_core ide_cd \
+    libata ata_piix ahci pata_acpi ata_generic \
+    usbcore xhci_pci xhci_hcd ehci_pci ehci_hcd \
+    uhci_hcd ohci_pci ohci_hcd usb_storage uas sd_mod \
+    nvme nvme_core mmc_block \
+    virtio_pci virtio_blk virtio_scsi
+do
+    if /sbin/modprobe "$module" >/dev/null 2>&1; then
+        [ "$DEBUG" -eq 1 ] && log "Loaded module: $module"
+    else
+        [ "$DEBUG" -eq 1 ] && log "Module unavailable or not needed: $module"
+    fi
+done
 
 "$BB" mdev -s 2>/dev/null || true
 
-# Load storage, filesystem and overlay modules.
-for module in \
-    loop overlay squashfs isofs \
-    usbcore xhci_pci xhci_hcd ehci_pci ehci_hcd \
-    uhci_hcd ohci_pci ohci_hcd usb_storage uas \
-    sd_mod sr_mod cdrom \
-    ahci ata_piix nvme mmc_block \
-    virtio_pci virtio_blk
-do
-    /sbin/modprobe "$module" 2>/dev/null || true
-done
-
-log "Searching for NOZHAT installation media..."
-
-FOUND=
-COUNT=0
+log "Searching for NOZHAT ISO media (image: $LIVE_IMAGE)..."
 
 while [ "$COUNT" -lt 60 ] && [ -z "$FOUND" ]; do
     "$BB" mdev -s 2>/dev/null || true
 
     for device in \
-        /dev/sr* \
-        /dev/sd* \
-        /dev/nvme*n* \
-        /dev/nvme*n*p* \
-        /dev/mmcblk* \
-        /dev/mmcblk*p* \
-        /dev/vd* \
-        /dev/hd*
+        /dev/sr* /dev/hd* /dev/sd* /dev/vd* \
+        /dev/nvme*n* /dev/nvme*n*p* \
+        /dev/mmcblk* /dev/mmcblk*p*
     do
         [ -b "$device" ] || continue
 
-        if "$BB" mount -t iso9660 -o ro "$device" "$MEDIA" 2>/dev/null; then
-            if [ -f "$MEDIA$LIVE_IMAGE" ]; then
-                FOUND="$device"
-                break
-            fi
+        log "Trying ISO9660 mount: $device"
 
-            "$BB" umount "$MEDIA" 2>/dev/null || true
+        LAST_MOUNT_ERROR=$("$BB" mount -t iso9660 -o ro "$device" "$MEDIA" 2>&1)
+
+        if [ -f "$MEDIA$LIVE_IMAGE" ]; then
+            FOUND="$device"
+            break
         fi
+
+        "$BB" umount "$MEDIA" >/dev/null 2>&1 || true
     done
 
     [ -n "$FOUND" ] && break
@@ -112,50 +145,66 @@ while [ "$COUNT" -lt 60 ] && [ -z "$FOUND" ]; do
     "$BB" sleep 1
 done
 
-[ -n "$FOUND" ] || fail "NOZHAT ISO media was not found"
+[ -n "$FOUND" ] || fail "NOZHAT ISO media was not found after 60 seconds"
 
 log "Boot media found: $FOUND"
 
 [ -f "$MEDIA$LIVE_IMAGE" ] \
-    || fail "SquashFS image not found: $LIVE_IMAGE"
+    || fail "SquashFS image not found: $MEDIA$LIVE_IMAGE"
 
-"$BB" mount -t squashfs -o loop,ro \
-    "$MEDIA$LIVE_IMAGE" "$LOWER" \
-    || fail "Cannot mount the SquashFS image"
+log "SquashFS image found; mounting read-only..."
+
+LAST_MOUNT_ERROR=$("$BB" mount -t squashfs -o loop,ro "$MEDIA$LIVE_IMAGE" "$LOWER" 2>&1)
+
+if ! "$BB" grep -qs " $LOWER " /proc/mounts; then
+    fail "Cannot mount the SquashFS image"
+fi
+
+log "SquashFS mounted successfully"
 
 "$BB" mount -t tmpfs \
     -o mode=0755,nosuid,nodev,size=65% \
     tmpfs "$RAM" \
     || fail "Cannot create writable RAM layer"
 
-"$BB" mkdir -p "$RAM/upper" "$RAM/work"
+"$BB" mkdir -p "$RAM/upper" "$RAM/work" \
+    || fail "Cannot create OverlayFS directories"
 
-"$BB" mount -t overlay overlay \
+log "Creating writable OverlayFS root..."
+
+LAST_MOUNT_ERROR=$("$BB" mount -t overlay overlay \
     -o "lowerdir=$LOWER,upperdir=$RAM/upper,workdir=$RAM/work" \
-    "$NEWROOT" \
-    || fail "Cannot mount the OverlayFS root"
+    "$NEWROOT" 2>&1)
+
+if ! "$BB" grep -qs " $NEWROOT " /proc/mounts; then
+    fail "Cannot mount the OverlayFS root"
+fi
 
 [ -x "$NEWROOT/sbin/init" ] \
-    || fail "The live system does not contain /sbin/init"
+    || fail "The live system does not contain executable /sbin/init"
+
+log "Live root verified; preparing switch_root..."
 
 "$BB" mkdir -p \
-    "$NEWROOT/dev" "$NEWROOT/proc" \
-    "$NEWROOT/sys" "$NEWROOT/run"
+    "$NEWROOT/dev" \
+    "$NEWROOT/proc" \
+    "$NEWROOT/sys" \
+    "$NEWROOT/run"
 
 "$BB" mount -o move /run "$NEWROOT/run" \
-    || fail "Cannot move /run"
+    || fail "Cannot move /run into the live root"
 
 "$BB" mount -o move /dev "$NEWROOT/dev" \
-    || fail "Cannot move /dev"
+    || fail "Cannot move /dev into the live root"
 
 "$BB" mount -o move /proc "$NEWROOT/proc" \
-    || fail "Cannot move /proc"
+    || fail "Cannot move /proc into the live root"
 
 "$BB" mount -o move /sys "$NEWROOT/sys" \
-    || fail "Cannot move /sys"
+    || fail "Cannot move /sys into the live root"
 
-log "Starting NOZHAT..."
+log "Starting NOZHAT via /sbin/init..."
 
 exec "$BB" switch_root "$NEWROOT" /sbin/init
 
-fail "switch_root failed"
+fail "switch_root returned unexpectedly"
