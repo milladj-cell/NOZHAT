@@ -90,9 +90,10 @@ jobs:
           test -s "$CHECKSUM"
 
           cd build/output
+
           sha256sum -c "$(basename "$CHECKSUM")"
 
-          SIZE="$(du -h "$ISO" | cut -f1)"
+          SIZE="$(du -h "$(basename "$ISO")" | cut -f1)"
 
           {
             echo "## NOZHAT ISO build summary"
